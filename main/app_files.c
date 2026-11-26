@@ -78,9 +78,12 @@ int fs_list(const char *dir, fs_entry_t **out)
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
         if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
-        // the folders a card or stick is mounted on only show while one is there
-        if (!storage_sd_ok() && !strcmp(dir, DISK_ROOT) && !strcmp(de->d_name, "SD")) continue;
-        if (!storage_usb_ok() && !strcmp(dir, DISK_ROOT) && !strcmp(de->d_name, "USB")) continue;
+        // the folders a card, stick or disk is mounted on only show while one is there
+        if (!strcmp(dir, DISK_ROOT)) {
+            char p[300];
+            fs_join(p, sizeof(p), dir, de->d_name);
+            if (storage_is_mount_point(p) && storage_path_gone(p)) continue;
+        }
         if (n == cap) {
             cap = cap ? cap * 2 : 32;
             fs_entry_t *nl = os_grow(list, n * sizeof(fs_entry_t), cap * sizeof(fs_entry_t));
@@ -396,8 +399,18 @@ static void files_get(widget_t *lv, int i, lv_item_t *it)
     files_t *f = lv->win->user;
     static char size[24];
     fs_entry_t *e = &f->ents[i];
-    bool top = e->is_dir && !strcmp(f->dir, DISK_ROOT);
-    const char *volume = top && !strcmp(e->name, "SD") ? "SD card" : top && !strcmp(e->name, "USB") ? "USB stick" : NULL;
+    const char *volume = NULL;
+    if (e->is_dir && !strcmp(f->dir, DISK_ROOT)) {
+        char p[300];
+        fs_join(p, sizeof(p), f->dir, e->name);
+        volume = storage_volume_of(p);
+        if (volume) {   // "Floppy disk" in the Type column
+            static char name[24];
+            strlcpy(name, storage_volume_name(volume), sizeof(name));
+            name[0] = toupper((unsigned char)name[0]);
+            volume = name;
+        }
+    }
     it->text = e->name;
     it->icon = volume ? &icon16_drive : fs_type_icon(e);
     if (e->is_dir) size[0] = 0; else os_fmt_size(size, sizeof(size), e->size);
@@ -603,7 +616,7 @@ static void files_eject(files_t *f)
 {
     const char *v = files_volume(f);
     if (!v) return;
-    const char *what = strcmp(v, USB_ROOT) ? "SD card" : "USB stick";
+    const char *what = storage_volume_name(v);
     char msg[80];
     wm_busy(true);
     bool ok = storage_eject(v);

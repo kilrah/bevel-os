@@ -335,7 +335,7 @@ static bool open_device(hid_host_device_handle_t h)
     return true;
 }
 
-// An interface found no channel. Input outranks a USB stick, so the stick gives its channels back if
+// An interface found no channel. Input outranks a USB stick (or floppy or CD drive), so it gives its channels back if
 // this looks like something needed: a boot keyboard or mouse, or anything at all while one of the two
 // is missing. A receiver's vendor interface, with both already working, is not worth a stick.
 static void open_device_or_evict(hid_host_device_handle_t h)
@@ -344,8 +344,8 @@ static void open_device_or_evict(hid_host_device_handle_t h)
     hid_host_dev_params_t p;
     if (hid_host_device_get_params(h, &p) != ESP_OK) return;
     if (p.proto == HID_PROTOCOL_NONE && s_kbd_count && s_mouse_count) return;
-    if (usb_storage_eject()) {
-        ESP_LOGW(TAG, "USB stick unmounted: its host channels were needed for input");
+    if (usb_storage_evict()) {
+        ESP_LOGW(TAG, "USB stick or drive unmounted: its host channels were needed for input");
         open_device(h);
     }
 }

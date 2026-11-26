@@ -67,12 +67,16 @@ at 2x, not photos. More in [captures/](captures/), all from the real board.
   on another machine shows the screen and takes that browser's mouse, wheel and keyboard (keys go
   over as physical keys, so the board's keyboard layout applies). There is no password: anyone on
   the network can use it while it is on, so it is off until switched on. `main/remote.c`. Its
-  Files button opens `http://<board address>/files`, which lists the drive, the SD card and a USB
-  stick, downloads and uploads files, and renames, deletes and makes folders (`main/remote_files.c`).
+  Files button opens `http://<board address>/files`, which lists the drive, the SD card, a USB
+  stick, a floppy disk and a CD, downloads and uploads files, and renames, deletes and makes folders (`main/remote_files.c`).
 - USB sticks: a FAT-formatted stick on the USB host port, directly or behind a hub, appears as
   `/disk/USB` in Files, the file dialogs, apps and the web file browser. Eject (the button inside
-  the drive, File > Eject, the right-click menu or `eject` in the Terminal, with `usb` or `sd` when both are
-  mounted) unmounts a stick or an SD card so it can be taken out safely.
+  the drive, File > Eject, the right-click menu or `eject` in the Terminal, with `usb`, `sd`,
+  `floppy` or `cd` when several are mounted) unmounts a stick or an SD card so it can be taken out safely.
+- USB floppy and CD/DVD drives: a disk in a USB floppy drive appears as `/disk/Floppy` (FAT,
+  read and write), a data disc in a CD, DVD or Blu-ray drive behind a USB bridge as `/disk/CD`
+  (ISO 9660 with Joliet or Rock Ridge names, or UDF; read-only). Disks are noticed when they go in
+  and come out. Eject writes out and unmounts a floppy, and unmounts a disc and opens the tray.
 - Original look in the mid-90s style: own bitmap fonts, icons and cursors (drawn as ASCII art in
   `tools/assets/src/`), no copied artwork.
 
@@ -187,6 +191,14 @@ C and a little assembly). The full description is in [docs/OS-REPORT.md](docs/OS
 - **USB sticks** (`main/usb_storage.c`): Espressif's `usb_host_msc` driver, mounted at `/disk/USB`.
   Input comes first: a stick is claimed once the bus is quiet, is left unmounted if too few host
   channels remain, and gives its channels back if a keyboard or mouse needs them later.
+- **Floppy and CD/DVD drives** (`main/usb_media.c`): the
+  [esp_usb_host_floppy](https://github.com/kilrah/esp_usb_host_floppy) and
+  [esp_usb_host_atapi](https://github.com/kilrah/esp_usb_host_atapi) components, pinned to release
+  tags in `main/idf_component.yml`. An optical drive behind a USB bridge has the same interface
+  descriptors as a stick, so such a device is offered to the ATAPI driver first, which turns down
+  anything that is not an optical drive (INQUIRY), and the stick driver gets the rest. Neither kind
+  of drive reports a disk going in or out, so the drives are polled every 2 s; a floppy disk is
+  cached whole in PSRAM on the P4 (16 cylinders on the S3).
 - **Storage** (`main/storage.c`, `partitions.csv`): the S3 board has **no SD card**. The drive is a
   12 MB wear-levelled FAT partition in the board's own flash, mounted at `/disk`. It is formatted
   automatically if it cannot be mounted. The bundled apps and sample files are also embedded in the
@@ -328,7 +340,9 @@ To rebuild `Doom.elf` from source: `tools/build_doom.sh esp32s3` or `tools/build
   stick stays unmounted. The P4 has 16.
 - **USB is full speed on both boards** (about 500 KB/s reading and 800 KB/s writing measured with a
   1 GB stick on the S3). **Sticks must be FAT formatted**, exFAT and NTFS are not supported, and only
-  one is used at a time.
+  one is used at a time. The same goes for floppy drives and optical drives: one of each. Reading a
+  DVD reached about 770 KB/s on the P4, and a floppy reads at about 25 KB/s, the drive's own speed.
+  Audio CDs are not mounted (they have no files), and a floppy disk is not formatted from the OS.
 - **The browser is text only:** no images, JavaScript, style sheets or form POSTs. Google search
   needs JavaScript and fails; typing words in the address bar searches FrogFind instead.
 - **The Wi-Fi password is stored in plain text** on the drive (`/disk/System/wifi.ini`).

@@ -161,7 +161,18 @@ bool os_serial_command(const char *cmd, char *arg)
     }
 #endif
     if (!strcmp(cmd, "usbeject")) { serial_printf("%s\n", usb_storage_eject() ? "ejected" : "no stick mounted"); return true; }
-    if (!strcmp(cmd, "usbdisk")) { char s[64]; os_usb_summary(s, sizeof(s)); serial_printf("usb stick: %s\n", s); return true; }
+    if (!strcmp(cmd, "usbdisk")) {
+        char s[64];
+        os_usb_summary(s, sizeof(s)); serial_printf("usb stick: %s\n", s);
+        os_floppy_summary(s, sizeof(s)); serial_printf("floppy: %s\n", s);
+        os_cd_summary(s, sizeof(s)); serial_printf("cd: %s\n", s);
+        return true;
+    }
+    if (!strcmp(cmd, "mediaeject")) {   // mediaeject floppy|cd
+        const char *root = !strcmp(arg, "cd") ? CD_ROOT : !strcmp(arg, "floppy") ? FLOPPY_ROOT : NULL;
+        serial_printf("%s\n", root && usb_storage_eject_volume(root) ? "ejected" : "nothing to eject");
+        return true;
+    }
     if (!strcmp(cmd, "usbcycle")) { extern volatile int usb_force_cycle; usb_force_cycle = 1; return true; }
     if (!strcmp(cmd, "usbstat")) { extern int usb_keyboards(void), usb_mice(void); serial_printf("keyboards %d mice %d\n", usb_keyboards(), usb_mice()); return true; }
     if (!strcmp(cmd, "usblog")) {

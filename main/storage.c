@@ -81,7 +81,9 @@ bool storage_init(void)
 #if BOARD_HAS_SD
         mkdir(SD_ROOT, 0777);    // the folder the card is mounted on
 #endif
-        mkdir(USB_ROOT, 0777);   // and the one a USB stick is mounted on
+        mkdir(USB_ROOT, 0777);   // and the ones a USB stick, floppy disk or CD is mounted on
+        mkdir(FLOPPY_ROOT, 0777);
+        mkdir(CD_ROOT, 0777);
         // The bundled programs are kept in the firmware too and put back if missing or outdated.
         // One block of the boot bar per program: after a firmware update these are rewritten, which
         // is the part of the boot the user notices (Doom.elf alone is most of a megabyte).
@@ -248,7 +250,7 @@ bool storage_is_mount_point(const char *path)
 #if BOARD_HAS_SD
     if (!strcmp(path, SD_ROOT)) return true;
 #endif
-    return !strcmp(path, DISK_ROOT) || !strcmp(path, USB_ROOT);
+    return !strcmp(path, DISK_ROOT) || !strcmp(path, USB_ROOT) || !strcmp(path, FLOPPY_ROOT) || !strcmp(path, CD_ROOT);
 }
 
 static bool path_under(const char *path, const char *root)
@@ -257,21 +259,35 @@ static bool path_under(const char *path, const char *root)
     return !strncmp(path, root, n) && (path[n] == '/' || !path[n]);
 }
 
+// The volumes mounted inside the drive, and whether each is there now.
+static const struct { const char *root, *name; bool (*ok)(void); } s_volumes[] = {
+#if BOARD_HAS_SD
+    {SD_ROOT, "SD card", storage_sd_ok},
+#endif
+    {USB_ROOT, "USB stick", storage_usb_ok},
+    {FLOPPY_ROOT, "floppy disk", storage_floppy_ok},
+    {CD_ROOT, "CD", storage_cd_ok},
+};
+#define NVOLUMES (sizeof(s_volumes) / sizeof(s_volumes[0]))
+
 const char *storage_volume_of(const char *path)
 {
-    if (storage_usb_ok() && path_under(path, USB_ROOT)) return USB_ROOT;
-#if BOARD_HAS_SD
-    if (s_sd_mounted && path_under(path, SD_ROOT)) return SD_ROOT;
-#endif
+    for (size_t i = 0; i < NVOLUMES; i++)
+        if (s_volumes[i].ok() && path_under(path, s_volumes[i].root)) return s_volumes[i].root;
     return NULL;
+}
+
+const char *storage_volume_name(const char *volume)
+{
+    for (size_t i = 0; i < NVOLUMES; i++) if (!strcmp(volume, s_volumes[i].root)) return s_volumes[i].name;
+    return "drive";
 }
 
 bool storage_path_gone(const char *path)
 {
-#if BOARD_HAS_SD
-    if (!s_sd_mounted && path_under(path, SD_ROOT)) return true;
-#endif
-    return !storage_usb_ok() && path_under(path, USB_ROOT);
+    for (size_t i = 0; i < NVOLUMES; i++)
+        if (!s_volumes[i].ok() && path_under(path, s_volumes[i].root)) return true;
+    return false;
 }
 
 bool storage_eject(const char *volume)
@@ -279,12 +295,16 @@ bool storage_eject(const char *volume)
 #if BOARD_HAS_SD
     if (!strcmp(volume, SD_ROOT)) return sd_eject();
 #endif
-    return !strcmp(volume, USB_ROOT) && usb_storage_eject();
+    if (!strcmp(volume, USB_ROOT)) return usb_storage_eject();
+    return usb_storage_eject_volume(volume);
 }
 
 bool storage_df_path(const char *path, uint64_t *total, uint64_t *free_bytes)
 {
     const char *volume = storage_volume_of(path);
+    // the floppy and the CD: as of the storage task's last look, so a repaint never waits for the drive
+    if (volume && !strcmp(volume, FLOPPY_ROOT)) return storage_floppy_df(total, free_bytes);
+    if (volume && !strcmp(volume, CD_ROOT)) return storage_cd_df(total, free_bytes);
     if (volume) return esp_vfs_fat_info(volume, total, free_bytes) == ESP_OK;
     return storage_df(total, free_bytes);
 }
@@ -298,6 +318,7 @@ void os_shutdown_prepare(void)
 void storage_unmount(void)
 {
     usb_storage_eject();
+    usb_storage_eject_volume(FLOPPY_ROOT);      // writes out what the floppy still holds in its cache
 #if BOARD_HAS_SD
     if (s_sd_mounted) { s_sd_mounted = false; esp_vfs_fat_sdcard_unmount(SD_ROOT, s_card); s_card = NULL; }
 #endif

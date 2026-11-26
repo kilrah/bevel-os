@@ -32,8 +32,8 @@ static void sys_paint(widget_t *w, gfx_t *g)
     uint32_t flash = 0;
     esp_flash_get_size(NULL, &flash);
     uint32_t up = os_uptime_ms() / 1000;
-    const char *labels[12];
-    char vals[12][64];
+    const char *labels[16];
+    char vals[16][64];
     int n = 0;
     labels[n] = "Processor:"; snprintf(vals[n++], 64, OS_CHIP " rev %d.%d, %d cores at %d MHz", chip.revision / 100, chip.revision % 100, chip.cores, CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ);
     labels[n] = "Memory:"; snprintf(vals[n++], 64, "%u KB free of %u KB internal RAM",
@@ -44,6 +44,8 @@ static void sys_paint(widget_t *w, gfx_t *g)
     labels[n] = "Drive:"; os_disk_summary(vals[n++], 64);
     labels[n] = "SD card:"; os_sd_summary(vals[n++], 64);
     labels[n] = "USB stick:"; os_usb_summary(vals[n++], 64);
+    labels[n] = "Floppy disk:"; os_floppy_summary(vals[n++], 64);
+    labels[n] = "CD:"; os_cd_summary(vals[n++], 64);
     labels[n] = "Display:";
 #if DISP_HAS_OVERLAYS
     snprintf(vals[n++], 64, "%d x %d DSI panel, 16-bit colour", SCREEN_W, SCREEN_H);
@@ -73,11 +75,11 @@ static void sys_ok(widget_t *w, int code) { wm_close(w->win); }
 void app_system(const char *arg)
 {
     if (s_sys) { wm_activate(s_sys); return; }
-    window_t *w = wm_create("System", 400, 272, 0);
+    window_t *w = wm_create("System", 400, 304, 0);
     w->icon = &icon16_computer;
     w->task_id = 0;
-    ui_canvas(w, 12, 10, 376, 222, &sys_ops, false);
-    widget_t *ok = ui_button(w, 310, 238, 78, 24, "OK", sys_ok);
+    ui_canvas(w, 12, 10, 376, 254, &sys_ops, false);
+    widget_t *ok = ui_button(w, 310, 270, 78, 24, "OK", sys_ok);
     w->def_btn = ok; w->cancel_btn = ok;
     w->on_destroy = sys_destroy;
     s_sys = w;

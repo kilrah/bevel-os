@@ -41,10 +41,13 @@ bool os_task_kill(int task_id);             // false if task_id is not a loaded 
 #define SD_ROOT DISK_ROOT "/SD"            // where a microSD card appears
 #endif
 #define USB_ROOT DISK_ROOT "/USB"          // where a USB stick appears
+#define FLOPPY_ROOT DISK_ROOT "/Floppy"    // a disk in a USB floppy drive
+#define CD_ROOT DISK_ROOT "/CD"            // a disc in a USB CD/DVD drive (read-only)
 bool storage_sd_ok(void);                  // false on boards without a card reader
-bool storage_is_mount_point(const char *path);  // the drive, or the folder a card or stick is mounted on
-const char *storage_volume_of(const char *path); // SD_ROOT or USB_ROOT if path is on that mounted volume, else NULL
-bool storage_path_gone(const char *path);       // path is where a card or stick would be, and none is mounted
+bool storage_is_mount_point(const char *path);  // the drive, or the folder a card, stick or disk is mounted on
+const char *storage_volume_of(const char *path); // SD_ROOT, USB_ROOT... if path is on that mounted volume, else NULL
+const char *storage_volume_name(const char *volume); // "SD card", "USB stick", "floppy disk", "CD"
+bool storage_path_gone(const char *path);       // path is where a card, stick or disk would be, and none is mounted
 bool storage_eject(const char *volume);         // volume as returned by storage_volume_of
 bool storage_init(void);
 bool storage_ok(void);
@@ -56,7 +59,18 @@ void os_fmt_size(char *buf, int n, uint64_t bytes);
 // usb_storage.c
 bool storage_usb_ok(void);                 // a stick is mounted at USB_ROOT
 bool usb_storage_eject(void);              // unmount it; false if there was none
+bool usb_storage_eject_volume(const char *root);  // USB_ROOT, FLOPPY_ROOT or CD_ROOT (also opens the tray)
+bool usb_storage_evict(void);              // a stick or drive gives its host channels back for input
 void os_usb_summary(char *buf, int n);     // "812.0 MB free of 960.0 MB" / "no stick"
+
+// usb_media.c
+bool storage_floppy_ok(void);              // a floppy disk is mounted at FLOPPY_ROOT
+bool storage_cd_ok(void);                  // a disc is mounted at CD_ROOT
+bool storage_cd_drive(void);               // an optical drive is attached (its tray can be opened)
+bool storage_floppy_df(uint64_t *total, uint64_t *free_bytes);  // as of the last look, without disk access
+bool storage_cd_df(uint64_t *total, uint64_t *free_bytes);
+void os_floppy_summary(char *buf, int n);  // "MY DISK, 1.2 MB free of 1.3 MB" / "no disk"
+void os_cd_summary(char *buf, int n);      // "MY CD, 650.1 MB, ISO 9660, read-only" / "audio CD"
 
 #if BOARD_HAS_WIFI_REMOTE
 // main.c: ESP-Hosted has its SDIO link to the ESP32-C6 running. The card slot and the C6 share one

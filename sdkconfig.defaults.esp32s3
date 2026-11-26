@@ -30,8 +30,12 @@ CONFIG_ESP_CONSOLE_UART_BAUDRATE=2000000
 # USB host: lets main/usb_input.c turn away devices that would use up the 8 host channels
 CONFIG_USB_HOST_ENABLE_ENUM_FILTER_CALLBACK=y
 
-# Storage: 12 MB FAT drive in the internal flash (no card reader on this board)
+# Storage: 12 MB FAT drive in the internal flash (no card reader on this board), plus a USB stick at
+# /disk/USB and a USB floppy disk at /disk/Floppy: three FAT volumes. A CD at /disk/CD is a VFS
+# mount of its own.
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions_esp32s3.csv"
+CONFIG_FATFS_VOLUME_COUNT=3
+CONFIG_VFS_MAX_COUNT=10
 
 # Wi-Fi is the S3's own radio: its buffers in PSRAM, and no IRAM tricks that would eat internal RAM
 CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y

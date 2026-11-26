@@ -384,6 +384,42 @@ dependencies:
     source:
       type: idf
     version: 6.1.0
+  kilrah/esp_usb_host_atapi:
+    component_hash: 367b6d8a9367aeffb06867489010bc89322734fd55295935dedec3cd5961bb50
+    dependencies:
+    - name: idf
+      version: '>=6.0'
+    - name: espressif/usb
+      public: true
+      version: ^1.0.0
+    source:
+      git: https://github.com/kilrah/esp_usb_host_atapi.git
+      path: .
+      type: git
+    targets:
+    - esp32s2
+    - esp32s3
+    - esp32p4
+    - esp32s31
+    version: 90b561e43b48c50c78facc47db42e89eb7efd827
+  kilrah/esp_usb_host_floppy:
+    component_hash: f39cab5a3759851bb98643012f13e1c61019e51829fe06e2291de600ac4d66ef
+    dependencies:
+    - name: idf
+      version: '>=6.0'
+    - name: espressif/usb
+      public: true
+      version: ^1.0.0
+    source:
+      git: https://github.com/kilrah/esp_usb_host_floppy.git
+      path: .
+      type: git
+    targets:
+    - esp32s2
+    - esp32s3
+    - esp32p4
+    - esp32s31
+    version: ff6f217df24148e2b9d3728516777b0ab783f971
 direct_dependencies:
 - espressif/elf_loader
 - espressif/esp_codec_dev
@@ -397,6 +433,8 @@ direct_dependencies:
 - espressif/usb_host_hid
 - espressif/usb_host_msc
 - idf
-manifest_hash: 988920cafcc8faa337c14b03406184e03a990eea1d724918d0b6577186b39707
+- kilrah/esp_usb_host_atapi
+- kilrah/esp_usb_host_floppy
+manifest_hash: 01f8b0b5bde225127b0253f0e1db5ac4fe8860604d973fd20c2bb93cd10b4ad9
 target: esp32p4
 version: 3.0.0

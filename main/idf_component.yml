@@ -9,6 +9,13 @@ dependencies:
   espressif/usb_host_hid: ^1.0
   # USB sticks (usb_storage.c)
   espressif/usb_host_msc: ^1.1
+  # USB floppy drives and CD/DVD drives (usb_media.c), pinned to their release tags
+  kilrah/esp_usb_host_floppy:
+    git: https://github.com/kilrah/esp_usb_host_floppy.git
+    version: v0.1.0
+  kilrah/esp_usb_host_atapi:
+    git: https://github.com/kilrah/esp_usb_host_atapi.git
+    version: v0.2.0
   # loadable apps
   espressif/elf_loader: "*"
   # JPEG pictures in the viewer (TJpgDec, built from source: see sdkconfig.defaults)

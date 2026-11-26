@@ -1,11 +1,12 @@
 // USB sticks: a FAT-formatted mass storage device on the USB host port appears as the folder /disk/USB
 // (a FAT mount inside the drive, like the SD card), so Files, the file dialogs and loaded apps reach it
-// without knowing about it. One stick at a time.
+// without knowing about it. One stick at a time. This file's task also hands floppy and CD/DVD drives
+// to usb_media.c and does all the work on them, so every device is only ever used from one task.
 //
 // A stick holds three of the controller's host channels, and the S3 only has eight (usb_input.c), so
-// the keyboard and mouse come first: the stick is only claimed once the bus has gone quiet, is left
-// alone if there is no room, and gives its channels back if an input device turns up later and cannot
-// get one. After that, or after "eject", it stays unmounted until it is plugged in again.
+// the keyboard and mouse come first: a stick or drive is only claimed once the bus has gone quiet, is
+// left alone if there is no room, and gives its channels back if an input device turns up later and
+// cannot get one. After that, or after "eject", a stick stays unmounted until it is plugged in again.
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,6 +20,7 @@
 #include "esp_blockdev.h"
 #include "usb/usb_host.h"
 #include "usb/msc_host.h"
+#include "usb_media.h"
 #include "wm.h"
 #include "os.h"
 
@@ -38,10 +40,17 @@ static const char *TAG = "usbdisk";
 #endif
 
 typedef enum { EV_ATTACHED, EV_GONE, EV_EJECT } ev_kind_t;
-typedef struct { ev_kind_t kind; uint8_t addr; msc_host_device_handle_t dev; } ev_t;
+typedef struct {
+    ev_kind_t kind;
+    uint8_t src;            // which driver reported it (SRC_*)
+    uint8_t addr;           // EV_ATTACHED
+    void *dev;              // EV_GONE: that driver's handle
+    const char *root;       // EV_EJECT: the volume, or NULL for any (input needs the channels)
+} ev_t;
 
 static QueueHandle_t s_q;
-static SemaphoreHandle_t s_io_lock, s_eject_done;
+static SemaphoreHandle_t s_io_lock, s_eject_done, s_req_lock;
+static volatile bool s_eject_ok;
 
 static msc_host_device_handle_t s_dev;
 static esp_blockdev_handle_t s_inner;   // the driver's block device
@@ -173,59 +182,140 @@ static void detach(bool still_there, const char *status)
 
 // ---------------------------------------------------------------- task
 
+// Three drivers hear about every new device, and each reports the ones with an interface it could
+// drive: the floppy driver UFI (and SFF-8070i) interfaces, the ATAPI driver every Bulk-Only one with
+// a SCSI, SFF-8020i or SFF-8070i subclass, the stick driver Bulk-Only SCSI ones. A CD/DVD drive
+// behind a USB bridge and a stick look the same in their descriptors (Bulk-Only, SCSI), so such a
+// device is offered to the ATAPI driver first, which asks it (INQUIRY) and turns down anything that
+// is not an optical drive; the stick driver gets the rest.
+enum { SRC_MSC = 1, SRC_FLOPPY = 2, SRC_ATAPI = 4 };
+#define MEDIA_POLL_MS 2000
+#define MAX_PENDING 4
+
 static void msc_event(const msc_host_event_t *e, void *arg)
 {
-    ev_t ev = {0};
+    ev_t ev = {.src = SRC_MSC};
     if (e->event == MSC_DEVICE_CONNECTED) { ev.kind = EV_ATTACHED; ev.addr = e->device.address; }
     else if (e->event == MSC_DEVICE_DISCONNECTED) { ev.kind = EV_GONE; ev.dev = e->device.handle; }
     else return;
     xQueueSend(s_q, &ev, pdMS_TO_TICKS(100));
 }
 
+static void floppy_event(const floppy_host_event_t *e, void *arg)
+{
+    ev_t ev = {.src = SRC_FLOPPY};
+    if (e->event == FLOPPY_DEVICE_CONNECTED) { ev.kind = EV_ATTACHED; ev.addr = e->device.address; }
+    else { ev.kind = EV_GONE; ev.dev = e->device.handle; }
+    xQueueSend(s_q, &ev, pdMS_TO_TICKS(100));
+}
+
+static void atapi_event(const atapi_host_event_t *e, void *arg)
+{
+    ev_t ev = {.src = SRC_ATAPI};
+    if (e->event == ATAPI_DEVICE_CONNECTED) { ev.kind = EV_ATTACHED; ev.addr = e->device.address; }
+    else { ev.kind = EV_GONE; ev.dev = e->device.handle; }
+    xQueueSend(s_q, &ev, pdMS_TO_TICKS(100));
+}
+
+static void attach_device(uint8_t addr, uint8_t srcs)
+{
+    if (srcs & SRC_FLOPPY) { media_floppy_attach(addr); return; }
+    if (srcs & SRC_ATAPI) {
+        esp_err_t err = media_cd_attach(addr);
+        if (err == ESP_OK) return;
+        if (err != ESP_ERR_NOT_SUPPORTED && err != ESP_ERR_INVALID_STATE)
+            ESP_LOGW(TAG, "device %d: no answer as an optical drive (%s)", addr, esp_err_to_name(err));
+    }
+    if (!(srcs & SRC_MSC)) return;
+    if (s_dev) { ESP_LOGW(TAG, "one stick at a time: this one is ignored"); return; }
+    s_status = "starting";
+    attach(addr);
+}
+
+static void device_gone(const ev_t *e)
+{
+    if (e->src == SRC_MSC) { if (e->dev == s_dev) detach(false, "no stick"); }
+    else if (e->src == SRC_FLOPPY) media_floppy_gone(e->dev);
+    else media_cd_gone(e->dev);
+}
+
+static bool eject_volume(const char *root)
+{
+    if (!root) {    // for input: the stick first, then a drive
+        if (s_dev) { detach(true, "not mounted, USB channels in use"); return true; }
+        return media_evict();
+    }
+    if (strcmp(root, USB_ROOT)) return media_eject(root);
+    if (!s_mounted) return false;
+    detach(true, "ejected, plug it in again to use it");
+    return true;
+}
+
 static void storage_task(void *arg)
 {
     extern int usb_devices_mounted(void), usb_hid_activity(void);
-    uint8_t pending = 0;
+    struct { uint8_t addr, srcs; } pend[MAX_PENDING];
+    int npend = 0;
     int quiet = 0, waited = 0, last_dev = -1, last_hid = -1;
+    TickType_t next_poll = 0;
     for (;;) {
+        TickType_t wait = portMAX_DELAY;
+        if (npend) wait = pdMS_TO_TICKS(100);
+        else if (media_drives_present()) {
+            int32_t left = (int32_t)(next_poll - xTaskGetTickCount());
+            wait = left > 0 ? (TickType_t)left : 0;
+        }
         ev_t e;
-        if (xQueueReceive(s_q, &e, pending ? pdMS_TO_TICKS(100) : portMAX_DELAY)) {
+        if (xQueueReceive(s_q, &e, wait)) {
             switch (e.kind) {
-            case EV_ATTACHED:
-                if (s_dev || pending) { ESP_LOGW(TAG, "one stick at a time: this one is ignored"); break; }
-                pending = e.addr;
+            case EV_ATTACHED: {
+                int i = 0;
+                while (i < npend && pend[i].addr != e.addr) i++;
+                if (i == npend) {
+                    if (npend == MAX_PENDING) break;
+                    pend[npend].addr = e.addr;
+                    pend[npend].srcs = 0;
+                    npend++;
+                }
+                pend[i].srcs |= e.src;
                 quiet = waited = 0; last_dev = last_hid = -1;
-                s_status = "starting";
                 break;
+            }
             case EV_GONE:
-                if (e.dev == s_dev) detach(false, "no stick");
+                device_gone(&e);
                 break;
             case EV_EJECT:
-                detach(true, "ejected, plug it in again to use it");
+                s_eject_ok = eject_volume(e.root);
                 xSemaphoreGive(s_eject_done);
                 break;
             }
             continue;
         }
-        if (!pending) continue;
+        if (media_drives_present() && (int32_t)(xTaskGetTickCount() - next_poll) >= 0) {
+            media_poll();
+            next_poll = xTaskGetTickCount() + pdMS_TO_TICKS(MEDIA_POLL_MS);
+        }
+        if (!npend) continue;
         int d = usb_devices_mounted(), h = usb_hid_activity();
         quiet = d == last_dev && h == last_hid ? quiet + 100 : 0;
         last_dev = d; last_hid = h;
         waited += 100;
         if (quiet >= SETTLE_MS || waited >= SETTLE_MAX_MS) {
-            attach(pending);
-            pending = 0;
+            for (int i = 0; i < npend; i++) attach_device(pend[i].addr, pend[i].srcs);
+            npend = 0;
+            next_poll = xTaskGetTickCount() + pdMS_TO_TICKS(MEDIA_POLL_MS);
         }
     }
 }
 
 void usb_storage_start(void)
 {
-    s_q = xQueueCreate(6, sizeof(ev_t));
+    s_q = xQueueCreate(8, sizeof(ev_t));
     s_io_lock = xSemaphoreCreateMutex();
+    s_req_lock = xSemaphoreCreateMutex();
     s_eject_done = xSemaphoreCreateBinary();
-    // The driver's task also completes every transfer, so file access waits on it: it runs above the
-    // tasks that read and write files.
+    // Each driver's task also completes every transfer, so file access waits on it: they run above
+    // the tasks that read and write files.
     const msc_host_driver_config_t cfg = {
         .create_backround_task = true,
         .task_priority = 7,
@@ -234,18 +324,46 @@ void usb_storage_start(void)
         .callback = msc_event,
     };
     ESP_ERROR_CHECK(msc_host_install(&cfg));
-    xTaskCreatePinnedToCore(storage_task, "usbdisk", 4096, NULL, 3, NULL, SYS_CORE);
+    const floppy_host_driver_config_t fcfg = {
+        .create_background_task = true,
+        .task_priority = 7,
+        .stack_size = 4096,
+        .core_id = SYS_CORE,
+        .callback = floppy_event,
+    };
+    ESP_ERROR_CHECK(floppy_host_install(&fcfg));
+    const atapi_host_driver_config_t acfg = {
+        .create_background_task = true,
+        .task_priority = 7,
+        .stack_size = 4096,
+        .core_id = SYS_CORE,
+        .callback = atapi_event,
+    };
+    ESP_ERROR_CHECK(atapi_host_install(&acfg));
+    xTaskCreatePinnedToCore(storage_task, "usbdisk", 6144, NULL, 3, NULL, SYS_CORE);
+}
+
+// The storage task does all the work on the devices: ask it, and wait. root NULL: whatever holds host
+// channels, which input needs (usb_input.c).
+static bool request_eject(const char *root)
+{
+    xSemaphoreTake(s_req_lock, portMAX_DELAY);
+    xSemaphoreTake(s_eject_done, 0);
+    const ev_t e = {.kind = EV_EJECT, .root = root};
+    bool ok = xQueueSend(s_q, &e, pdMS_TO_TICKS(500)) == pdTRUE &&
+              xSemaphoreTake(s_eject_done, pdMS_TO_TICKS(15000)) == pdTRUE && s_eject_ok;
+    xSemaphoreGive(s_req_lock);
+    return ok;
 }
 
 // Unmounts the stick and gives back its channels. False if none was mounted.
-bool usb_storage_eject(void)
-{
-    if (!s_mounted) return false;
-    xSemaphoreTake(s_eject_done, 0);
-    const ev_t e = {.kind = EV_EJECT};
-    if (xQueueSend(s_q, &e, pdMS_TO_TICKS(500)) != pdTRUE) return false;
-    return xSemaphoreTake(s_eject_done, pdMS_TO_TICKS(8000)) == pdTRUE;
-}
+bool usb_storage_eject(void) { return s_mounted && request_eject(USB_ROOT); }
+
+// FLOPPY_ROOT, CD_ROOT or USB_ROOT. False if nothing was there to eject.
+bool usb_storage_eject_volume(const char *root) { return request_eject(root); }
+
+// For input: the stick, or else a floppy or optical drive, gives its host channels back.
+bool usb_storage_evict(void) { return request_eject(NULL); }
 
 bool storage_usb_ok(void) { return s_mounted; }
 

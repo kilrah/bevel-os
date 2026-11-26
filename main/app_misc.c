@@ -1520,29 +1520,40 @@ static bool term_parent_ok(const char *p)
     return term_dir(d);
 }
 
-// eject [usb|sd]: with no name, whichever one is mounted; with both mounted it has to be named.
+// eject [usb|sd|floppy|cd]: with no name, whichever one is mounted; with several mounted it has to be
+// named. "eject cd" opens the tray even with no disc mounted (an audio CD, or to put one in).
 static void term_eject(term_t *t, const char *which)
 {
-    bool usb = which && !strcasecmp(which, "usb");
+    static const struct { const char *word, *root; bool (*ok)(void); } vols[] = {
+        {"usb", USB_ROOT, storage_usb_ok},
 #if BOARD_HAS_SD
-    bool sd = which && !strcasecmp(which, "sd");
-    if (which && !usb && !sd) { term_puts(t, "eject: use eject usb or eject sd\n"); return; }
-    if (!which && storage_usb_ok() && storage_sd_ok()) {
-        term_puts(t, "eject: both are mounted, use eject usb or eject sd\n");
-        return;
-    }
-    if (!which) { usb = storage_usb_ok(); sd = storage_sd_ok(); }
-    if (!usb && !sd) { term_puts(t, "eject: no USB stick or SD card mounted\n"); return; }
-    if (sd) {
-        if (!storage_sd_ok()) term_puts(t, "eject: no SD card mounted\n");
-        else term_puts(t, storage_eject(SD_ROOT) ? "The SD card can be removed.\n" : "eject: the SD card could not be ejected\n");
-        return;
-    }
-#else
-    if (which && !usb) { term_puts(t, "eject: use eject or eject usb\n"); return; }
+        {"sd", SD_ROOT, storage_sd_ok},
 #endif
-    if (!storage_usb_ok()) term_puts(t, "eject: no USB stick mounted\n");
-    else term_puts(t, storage_eject(USB_ROOT) ? "The USB stick can be removed.\n" : "eject: the USB stick could not be ejected\n");
+        {"floppy", FLOPPY_ROOT, storage_floppy_ok},
+        {"cd", CD_ROOT, storage_cd_ok},
+    };
+    const int nv = sizeof(vols) / sizeof(vols[0]);
+    int pick = -1, mounted = 0;
+    for (int i = 0; i < nv; i++) {
+        if (which && !strcasecmp(which, vols[i].word)) pick = i;
+        if (!which && vols[i].ok()) { mounted++; pick = i; }
+    }
+    if (which && pick < 0) {
+        term_puts(t, "eject: use eject usb, eject floppy, eject cd"
+#if BOARD_HAS_SD
+                     " or eject sd"
+#endif
+                     "\n");
+        return;
+    }
+    if (mounted > 1) { term_puts(t, "eject: several are mounted, name the one to eject (see help)\n"); return; }
+    if (pick < 0) { term_puts(t, "eject: nothing is mounted\n"); return; }
+    const char *name = storage_volume_name(vols[pick].root);
+    bool tray = !strcmp(vols[pick].root, CD_ROOT) && storage_cd_drive();
+    if (!vols[pick].ok() && !tray) { term_printf(t, "eject: no %s mounted\n", name); return; }
+    if (!storage_eject(vols[pick].root)) term_printf(t, "eject: the %s could not be ejected\n", name);
+    else if (tray) term_puts(t, "The tray is open.\n");
+    else term_printf(t, "The %s can be removed.\n", name);
 }
 
 static void term_exec(term_t *t, char *line)
@@ -1570,9 +1581,9 @@ static void term_exec(term_t *t, char *line)
                      "ver         version              uptime     time since power-on\n"
                      "clear       clear the screen     exit       close the terminal\n"
 #if BOARD_HAS_SD
-                     "eject [usb|sd]  unmount the USB stick or the SD card\n");
+                     "eject [usb|sd|floppy|cd]  unmount a stick, card or disk\n");
 #else
-                     "eject       unmount the USB stick\n");
+                     "eject [usb|floppy|cd]  unmount a stick or disk\n");
 #endif
     } else if (!strcmp(c, "ls") || !strcmp(c, "dir")) {
         term_path(t, argv[1], a, sizeof(a));
@@ -1652,6 +1663,10 @@ static void term_exec(term_t *t, char *line)
         term_printf(t, "%s\n", a);
         os_usb_summary(a, sizeof(a));
         term_printf(t, "USB stick: %s\n", a);
+        os_floppy_summary(a, sizeof(a));
+        term_printf(t, "Floppy: %s\n", a);
+        os_cd_summary(a, sizeof(a));
+        term_printf(t, "CD: %s\n", a);
     } else if (!strcmp(c, "eject")) {
         term_eject(t, argv[1]);
     } else if (!strcmp(c, "ver")) {

@@ -29,12 +29,14 @@ CONFIG_LIBC_NEWLIB=y
 # More than one hub level: the Logitech receiver sits behind the dock's hub
 CONFIG_USB_HOST_HUB_MULTI_LEVEL=y
 
-# Storage: the FAT drive in the internal flash, plus the microSD slot mounted inside it at /disk/SD
+# Storage: the FAT drive in the internal flash, plus the microSD slot mounted inside it at /disk/SD,
+# a USB stick at /disk/USB and a USB floppy disk at /disk/Floppy: four FAT volumes
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions_esp32p4.csv"
-CONFIG_FATFS_VOLUME_COUNT=3
+CONFIG_FATFS_VOLUME_COUNT=4
 
-# The drive, SD card and USB stick each take a slot in this table, and the camera needs one too
-CONFIG_VFS_MAX_COUNT=12
+# The drive, SD card, USB stick, floppy disk and CD each take a slot in this table, and the camera
+# needs one too
+CONFIG_VFS_MAX_COUNT=14
 
 # Wi-Fi through the ESP32-C6 (ESP-Hosted over SDIO 4-bit: CLK 18, CMD 19, D0-D3 14-17, C6 reset GPIO54;
 # the defaults of esp_hosted for the ESP32-P4)
