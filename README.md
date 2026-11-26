@@ -241,6 +241,9 @@ one go (the P4 is its default). The S3 board's console is UART0 at 2 Mbaud; the 
 its USB-Serial-JTAG port. An S3 devkit whose USB-UART bridge is a CH340 rather than a CP210x loses
 bytes at 2 Mbaud: build it with the third preset, `esp32s3-ch340`, which runs the console at 460800
 (`tools\flash.ps1 -Target esp32s3-ch340 -Port COM5`); `tools/bv.py` sees the CH340 and follows.
+The JC1060P470-V3 is the same board with a production ESP32-P4 (rev 3.x) instead of the V2's
+pre-production rev 1.x; the two need different builds, so it has its own preset, `esp32p4-v3`, which
+adds `sdkconfig.defaults.p4v3` to turn off the pre-3.0 chip support (`tools\flash.ps1 -Target esp32p4-v3`).
 
 `sdkconfig.defaults` holds what both boards share, and `sdkconfig.defaults.esp32s3` /
 `sdkconfig.defaults.esp32p4` add what differs (PSRAM speed, the console, the partition table, Wi-Fi

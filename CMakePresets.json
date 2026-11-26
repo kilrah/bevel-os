@@ -99,12 +99,50 @@
                 "debugLevel": 2,
                 "configs": [
                   "board/esp32p4-builtin.cfg"
+                ],
+                "args": []
+              }
+            }
+          ]
+        }
+      },
+      "environment": {
+        "OPENOCD_USB_ADAPTER_LOCATION": "1-2.1.4.2"
+      }
+    },
+    {
+      "name": "esp32p4-v3",
+      "binaryDir": "build-esp32p4-v3",
+      "cacheVariables": {
+        "IDF_TARGET": "esp32p4",
+        "SDKCONFIG_DEFAULTS": "${sourceDir}/sdkconfig.defaults;${sourceDir}/sdkconfig.defaults.p4v3",
+        "SDKCONFIG": "${sourceDir}/build-esp32p4-v3/sdkconfig"
+      },
+      "vendor": {
+        "espressif/vscode-esp-idf": {
+          "schemaVersion": 1,
+          "settings": [
+            {
+              "type": "flashBaudRate",
+              "value": "921600"
+            },
+            {
+              "type": "monitorBaudRate",
+              "value": "115200"
+            },
+            {
+              "type": "openOCD",
+              "value": {
+                "debugLevel": 2,
+                "configs": [
+                  "board/esp32p4-builtin.cfg"
                 ]
               }
             }
           ]
         }
-      }
+      },
+      "displayName": "esp32p4 (JC1060P470-V3, ESP32-P4 rev 3.x)"
     }
   ]
 }

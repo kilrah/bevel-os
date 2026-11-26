@@ -1,0 +1,5 @@
+# Guition JC1060P470-V3: the same board as the V2, but with a production ESP32-P4 (rev 3.2). The
+# esp32p4-v3 preset reads this after sdkconfig.defaults and sdkconfig.defaults.esp32p4, and turns off
+# the support for pre-3.0 chips that file selects (rev < 3.0 and rev >= 3.0 are mutually exclusive).
+CONFIG_ESP32P4_SELECTS_REV_LESS_V3=n
+CONFIG_ESP32P4_REV_MIN_301=y
