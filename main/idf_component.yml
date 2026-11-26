@@ -12,10 +12,10 @@ dependencies:
   # USB floppy drives and CD/DVD drives (usb_media.c), pinned to their release tags
   kilrah/esp_usb_host_floppy:
     git: https://github.com/kilrah/esp_usb_host_floppy.git
-    version: v0.1.0
+    version: v0.1.1
   kilrah/esp_usb_host_atapi:
     git: https://github.com/kilrah/esp_usb_host_atapi.git
-    version: v0.2.0
+    version: v0.2.1
   # loadable apps
   espressif/elf_loader: "*"
   # JPEG pictures in the viewer (TJpgDec, built from source: see sdkconfig.defaults)
