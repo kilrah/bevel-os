@@ -6,6 +6,10 @@
 #include "display.h"
 #include "os.h"
 #include "esp_heap_caps.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "sysstats.h"
 
 static window_t *s_bottom, *s_top;      // z-order
 static window_t *s_dead;                // destroyed, not yet freed (linked via ->next)
@@ -40,8 +44,112 @@ static int s_last_down_x, s_last_down_y, s_last_down_btn, s_last_clicks;
 
 // ---------------------------------------------------------------- timers
 #define MAX_TIMERS 24
-static struct { int id; int period; uint32_t due; bool repeat; timer_cb_t cb; void *arg; } s_timers[MAX_TIMERS];
+static struct { int id; int period; uint32_t due; bool repeat; timer_cb_t cb; void *arg; window_t *owner; } s_timers[MAX_TIMERS];
 static int s_timer_seq = 1;
+
+// ---------------------------------------------------------------- time per window
+//
+// A stack of the windows the GUI task is working for: dispatching an event can open a modal dialog,
+// which pumps events for other windows before it returns. Elapsed time is charged to the window on
+// top whenever the stack changes. It is time, not CPU time: an app that blocks the GUI task (reading
+// a slow disk) shows as busy for as long, which is what the user sees too. Waiting for events is
+// charged to no one.
+#define ACCT_DEPTH 8
+static window_t *s_acct[ACCT_DEPTH];
+static int s_acct_n;
+static uint64_t s_acct_t;
+
+static void acct_charge(void)
+{
+    uint64_t now = esp_timer_get_time();
+    window_t *w = s_acct_n > 0 && s_acct_n <= ACCT_DEPTH ? s_acct[s_acct_n - 1] : NULL;
+    if (w && wm_valid(w)) w->cpu_gui_us += now - s_acct_t;    // a window destroyed meanwhile counts no more
+    s_acct_t = now;
+}
+
+void wm_acct_push(window_t *w)
+{
+    acct_charge();
+    if (s_acct_n < ACCT_DEPTH) s_acct[s_acct_n] = w;
+    s_acct_n++;
+}
+
+void wm_acct_pop(void)
+{
+    acct_charge();
+    if (s_acct_n > 0) s_acct_n--;
+}
+
+// Helper tasks: a task's run time is only readable while it exists, so each one reports in as it ends
+// (wm_acct_task_end); the lock keeps it from ending while the GUI task reads it.
+#define ACCT_HELPERS 8
+static struct { TaskHandle_t t; window_t *w; } s_helpers[ACCT_HELPERS];
+static SemaphoreHandle_t s_helpers_lock;
+
+void wm_acct_task(window_t *w, void *task)
+{
+    if (!w || !task) return;
+    if (!s_helpers_lock) s_helpers_lock = xSemaphoreCreateMutex();
+    if (!s_helpers_lock) return;
+    xSemaphoreTake(s_helpers_lock, portMAX_DELAY);
+    for (int i = 0; i < ACCT_HELPERS; i++)
+        if (!s_helpers[i].t) { s_helpers[i].t = task; s_helpers[i].w = w; break; }
+    xSemaphoreGive(s_helpers_lock);
+}
+
+void wm_acct_task_end(void)
+{
+    if (!s_helpers_lock) return;
+    TaskHandle_t me = xTaskGetCurrentTaskHandle();
+    uint64_t rt = sysstats_task_runtime(me);
+    xSemaphoreTake(s_helpers_lock, portMAX_DELAY);
+    for (int i = 0; i < ACCT_HELPERS; i++) {
+        if (s_helpers[i].t != me) continue;
+        if (s_helpers[i].w) s_helpers[i].w->cpu_helper_us += rt;   // NULL: its window has gone
+        s_helpers[i].t = NULL;
+        s_helpers[i].w = NULL;
+    }
+    xSemaphoreGive(s_helpers_lock);
+}
+
+// GUI task, from wm_destroy: its helpers carry on, counting for no one
+static void acct_forget(window_t *w)
+{
+    if (!s_helpers_lock) return;
+    xSemaphoreTake(s_helpers_lock, portMAX_DELAY);
+    for (int i = 0; i < ACCT_HELPERS; i++) if (s_helpers[i].w == w) s_helpers[i].w = NULL;
+    xSemaphoreGive(s_helpers_lock);
+}
+
+int wm_win_cpu(window_t *w)
+{
+    if (!w || !wm_valid(w)) return -1;
+    acct_charge();
+    uint64_t total = w->cpu_gui_us;
+    if (s_helpers_lock) {
+        xSemaphoreTake(s_helpers_lock, portMAX_DELAY);
+        total += w->cpu_helper_us;
+        for (int i = 0; i < ACCT_HELPERS; i++)
+            if (s_helpers[i].t && s_helpers[i].w == w) total += sysstats_task_runtime(s_helpers[i].t);
+        xSemaphoreGive(s_helpers_lock);
+    }
+    uint64_t now = esp_timer_get_time();
+    if (w->cpu_prev_at && now - w->cpu_prev_at < 200000) return w->cpu_pct;   // asked again too soon
+    if (w->cpu_prev_at) {
+        // a helper that ended took its live time with it and added the same amount back: never negative
+        uint64_t d = total > w->cpu_prev_us ? total - w->cpu_prev_us : 0;
+        int pct = (int)(d * 100 / ((now - w->cpu_prev_at) * SYSSTATS_CORES));
+        w->cpu_pct = pct > 100 ? 100 : pct;
+    }
+    w->cpu_prev_us = total;
+    w->cpu_prev_at = now;
+    return w->cpu_pct;
+}
+
+void timer_owner(int id, window_t *w)
+{
+    for (int i = 0; id && i < MAX_TIMERS; i++) if (s_timers[i].id == id) s_timers[i].owner = w;
+}
 
 int timer_add(int period_ms, bool repeat, timer_cb_t cb, void *arg)
 {
@@ -53,6 +161,7 @@ int timer_add(int period_ms, bool repeat, timer_cb_t cb, void *arg)
             s_timers[i].repeat = repeat;
             s_timers[i].cb = cb;
             s_timers[i].arg = arg;
+            s_timers[i].owner = NULL;
             return s_timers[i].id;
         }
     }
@@ -85,13 +194,16 @@ static void timers_run(void)
         if (!s_timers[i].id || (int)(s_timers[i].due - now) > 0) continue;
         timer_cb_t cb = s_timers[i].cb;
         void *arg = s_timers[i].arg;
+        window_t *owner = s_timers[i].owner;
         if (s_timers[i].repeat) {
             s_timers[i].due += s_timers[i].period;
             if ((int)(s_timers[i].due - now) < 0) s_timers[i].due = now + s_timers[i].period;
         } else {
             s_timers[i].id = 0;
         }
+        wm_acct_push(owner);
         cb(arg);
+        wm_acct_pop();
     }
 }
 
@@ -289,7 +401,7 @@ static void wm_paint(gfx_t *g, const rect_t *area)
         start = s_bottom;
     }
     for (window_t *w = start; w; w = w->next) {
-        if (visible(w) && rect_overlap(&w->r, area)) paint_window(g, w);
+        if (visible(w) && rect_overlap(&w->r, area)) { wm_acct_push(w); paint_window(g, w); wm_acct_pop(); }
     }
     if (area->y + area->h > DESK_H) { shell_paint_taskbar(g, area); gfx_restore(g, &st); }
     menu_paint(g, area);
@@ -461,6 +573,7 @@ void wm_destroy(window_t *w)
     if (s_touch_scroll && s_touch_scroll->win == w) s_touch_scroll = NULL;
     if (s_drag.win == w) s_drag.mode = 0, s_drag.win = NULL;
     if (s_tbtn.win == w) s_tbtn.win = NULL;
+    acct_forget(w);
     unlink_win(w);
     w->next = s_dead;
     s_dead = w;
@@ -1038,7 +1151,35 @@ static void handle_touch(const event_t *e)
 static uint32_t s_fps, s_fps_count, s_fps_t0;
 uint32_t wm_fps(void) { return s_fps; }
 
+static void dispatch_event(const event_t *e);
+static void pump(int max_wait_ms);
+
+// The window an input event is for, for the time accounting: what has the pointer captured or the
+// gesture, a window's open menu, else the window under the pointer or with the keyboard. NULL (the
+// system) for the desktop, the taskbar and moving windows about.
+static window_t *event_owner(const event_t *e)
+{
+    if (e->type == EV_CALL) return NULL;    // a call from another task says for whom itself, if anyone
+    if (menu_is_open() || ui_popup_is_open()) return menubar_owner() ? menubar_owner() : s_active;
+    if (e->type == EV_KEY) return shell_has_focus() ? NULL : s_active;
+    if (s_drag.mode) return NULL;
+    if (e->type == EV_PINCH && s_pinch) return s_pinch->win;
+    if (e->type == EV_TOUCH && s_touch_scroll) return s_touch_scroll->win;
+    if (s_capture) return s_capture->win;
+    int x, y;
+    if (e->type == EV_MOUSE_DOWN || e->type == EV_MOUSE_UP) x = e->x, y = e->y;
+    else input_mouse_pos(&x, &y);
+    return window_at(x, y);
+}
+
 static void dispatch(const event_t *e)
+{
+    wm_acct_push(event_owner(e));
+    dispatch_event(e);
+    wm_acct_pop();
+}
+
+static void dispatch_event(const event_t *e)
 {
     switch (e->type) {
     case EV_KEY: handle_key(e); break;
@@ -1062,6 +1203,14 @@ static void dispatch(const event_t *e)
 }
 
 void wm_pump(int max_wait_ms)
+{
+    // the pump's own work and its waiting count for no window, also in a modal loop inside a window's code
+    wm_acct_push(NULL);
+    pump(max_wait_ms);
+    wm_acct_pop();
+}
+
+static void pump(int max_wait_ms)
 {
     reap();
     int t = timers_next_ms();

@@ -86,6 +86,7 @@ void app_system(const char *arg)
     w->on_destroy = sys_destroy;
     s_sys = w;
     s_sys_timer = timer_add(1000, true, sys_tick, NULL);
+    timer_owner(s_sys_timer, w);
     wm_show(w);
 }
 
@@ -105,9 +106,14 @@ static void tl_refresh(void *arg)
     for (window_t *w = wm_top(); w && n < 24; w = w->prev) {
         if ((w->flags & (WIN_HIDDEN | WIN_DEAD)) || w->owner || w == s_tl) continue;
         s_tl_wins[n] = w;
+        // a loaded program has its own tasks and memory; a built-in app is measured by the window
+        // manager (time) and reports its memory itself, or shows a dash
         int kb = os_task_mem_kb(w->task_id);
-        if (kb >= 0) snprintf(s_tl_mem[n], 16, "%d KB", kb); else strcpy(s_tl_mem[n], "(system)");
-        int cpu = os_task_cpu(w->task_id);
+        if (kb < 0 && w->on_mem) kb = (int)((w->on_mem(w) + 1023) / 1024);
+        if (kb >= 0) snprintf(s_tl_mem[n], 16, "%d KB", kb); else strcpy(s_tl_mem[n], "-");
+        // its own tasks (a loaded program), plus what the GUI task does for its window
+        int cpu = os_task_cpu(w->task_id), gui = wm_win_cpu(w);
+        if (cpu < 0) cpu = gui; else if (gui > 0) cpu = cpu + gui > 100 ? 100 : cpu + gui;
         if (cpu >= 0) snprintf(s_tl_cpu[n], 8, "%d%%", cpu); else s_tl_cpu[n][0] = 0;
         n++;
     }
@@ -273,6 +279,7 @@ void app_tasks(const char *arg)
     s_tl = w;
     tl_refresh(NULL);
     s_tl_timer = timer_add(1000, true, tl_refresh, NULL);
+    timer_owner(s_tl_timer, w);
     w->focus = s_tl_list;
     wm_show(w);
 }

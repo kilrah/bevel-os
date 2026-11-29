@@ -765,6 +765,12 @@ static void files_destroy(window_t *w)
     free(f);
 }
 
+static uint32_t files_mem(window_t *w)
+{
+    files_t *f = w->user;
+    return f ? sizeof(files_t) + (uint32_t)f->n * sizeof(fs_entry_t) : 0;
+}
+
 void app_files(const char *arg)
 {
     if (!storage_ok()) { msgbox(NULL, "Files", "The drive could not be mounted.", MB_ERROR, MB_OK); return; }
@@ -791,6 +797,7 @@ void app_files(const char *arg)
     w->on_key = files_key;
     w->on_resize = files_resize;
     w->on_destroy = files_destroy;
+    w->on_mem = files_mem;
     w->min_w = 260; w->min_h = 160;
     files_load(f, NULL);
     wm_show(w);

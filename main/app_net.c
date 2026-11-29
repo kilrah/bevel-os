@@ -73,6 +73,7 @@ static void scan_task(void *arg)
     memcpy(s_aps, found, sizeof(found));
     s_nap = n;
     ev_call(scan_done, NULL);
+    wm_acct_task_end();
     vTaskDelete(NULL);
 }
 
@@ -83,7 +84,8 @@ static void do_scan(widget_t *b, int code)
     wm_busy(true);
     ui_enable(s_scan_btn, false);
     refresh_status(NULL);
-    xTaskCreatePinnedToCore(scan_task, "wifi_scan", 4096, NULL, 3, NULL, SYS_CORE);
+    TaskHandle_t t = NULL;
+    if (xTaskCreatePinnedToCore(scan_task, "wifi_scan", 4096, NULL, 3, &t, SYS_CORE) == pdPASS) wm_acct_task(s_win, t);
 }
 
 static void do_connect(widget_t *b, int code)
@@ -141,6 +143,7 @@ void app_network(const char *arg)
     w->on_destroy = on_destroy;
     w->focus = s_list;
     s_timer = timer_add(1000, true, refresh_status, NULL);
+    timer_owner(s_timer, w);
     refresh_status(NULL);
     wm_show(w);
     if (s_nap <= 0 && !net_online()) do_scan(NULL, 0);

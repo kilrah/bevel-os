@@ -247,6 +247,7 @@ static void cam_task(void *arg)
         vTaskDelay(pdMS_TO_TICKS(3));
     }
     xSemaphoreGive(c->done);
+    wm_acct_task_end();
     vTaskDelete(NULL);
 }
 
@@ -363,6 +364,7 @@ static bool cam_start(cam_t *c)
         c->task = NULL;
         return false;
     }
+    wm_acct_task(c->win, c->task);
     c->frames = c->frames_seen = 0;
     ESP_LOGI(TAG, "streaming %dx%d", c->fw, c->fh);
     return true;
@@ -481,6 +483,15 @@ static void cam_destroy(window_t *w)
     free(c);
 }
 
+// the driver's frame buffers while it streams, the saved-picture copy, the true-colour layer
+static uint32_t cam_mem(window_t *w)
+{
+    cam_t *c = w->user;
+    if (!c) return 0;
+    uint32_t frame = (uint32_t)c->fw * c->fh * 2;
+    return sizeof(cam_t) + (c->task ? NBUF * frame : 0) + (c->shot ? frame : 0) + (c->ov >= 0 ? VIEW_W * VIEW_H * 2 : 0);
+}
+
 void app_camera(const char *arg)
 {
     if (s_cam) { wm_activate(s_cam->win); return; }
@@ -492,6 +503,7 @@ void app_camera(const char *arg)
     w->icon = &icon16_camera;
     w->user = c;
     w->on_destroy = cam_destroy;
+    w->on_mem = cam_mem;
     c->win = w;
     s_cam = c;
     int y = VIEW_H + 18;
@@ -507,4 +519,5 @@ void app_camera(const char *arg)
     wm_show(w);
     restart(c);
     c->timer = timer_add(1000, true, tick, c);
+    timer_owner(c->timer, w);
 }

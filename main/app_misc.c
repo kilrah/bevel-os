@@ -1396,6 +1396,14 @@ static void view_destroy(window_t *w)
     free(v);
 }
 
+// the picture, and the copy scaled to fit the window
+static uint32_t view_mem(window_t *w)
+{
+    viewer_t *v = w->user;
+    if (!v) return 0;
+    return sizeof(viewer_t) + (uint32_t)v->w * v->h * sizeof(pixel_t) + (v->fit.out ? SCREEN_W * SCREEN_H * sizeof(pixel_t) : 0);
+}
+
 void app_viewer(const char *arg)
 {
     char path[300] = "";
@@ -1436,6 +1444,7 @@ void app_viewer(const char *arg)
     v->canvas->flags |= WF_WANT_PINCH;
     w->on_resize = view_resize;
     w->on_destroy = view_destroy;
+    w->on_mem = view_mem;
     wm_show(w);
     if (too_big) wm_maximize(w, true);
 }
@@ -1456,6 +1465,12 @@ typedef struct {
     char cwd[256];
     char last[160];
 } term_t;
+
+static uint32_t term_mem(window_t *w)
+{
+    term_t *t = w->user;
+    return t ? sizeof(term_t) + (t->lines ? T_HIST * (T_COLS + 1) : 0) : 0;
+}
 
 static void term_newline(term_t *t)
 {
@@ -1870,6 +1885,7 @@ void app_terminal(const char *arg)
     t->canvas->flags &= ~WF_WANT_KEYUP;
     w->on_resize = term_resize;
     w->on_destroy = term_destroy;
+    w->on_mem = term_mem;
     w->min_w = 300; w->min_h = 120;
     term_puts(t, OS_NAME " terminal. Type help for the commands.\n");
     wm_show(w);

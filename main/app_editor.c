@@ -650,6 +650,11 @@ static void ed_resize(window_t *w)
 }
 
 static void ed_destroy(window_t *w) { free(w->user); }
+static uint32_t ed_mem(window_t *w)
+{
+    editor_t *ed = w->user;
+    return sizeof(editor_t) + sizeof(textarea_t) + (ed && ed->ta ? (uint32_t)ed->ta->cap : 0);
+}
 
 static const menu_item_t em_file[] = {
     {"&New\tCtrl+N", EC_NEW, NULL, NULL, 0},
@@ -690,6 +695,7 @@ void app_editor(const char *arg)
     w->on_close = ed_close;
     w->on_resize = ed_resize;
     w->on_destroy = ed_destroy;
+    w->on_mem = ed_mem;
     w->min_w = 240; w->min_h = 140;
     ed_title(ed);
     if (arg && arg[0] && !ed_load(ed, arg)) { ed->path[0] = 0; ed_title(ed); }

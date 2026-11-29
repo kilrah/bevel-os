@@ -71,8 +71,13 @@ struct window {
     void (*on_command)(window_t *w, int cmd);           // menu commands
     int  (*on_menu_state)(window_t *w, int cmd);        // extra MI_* flags for a menu item
     void (*on_activate)(window_t *w, bool active);
+    uint32_t (*on_mem)(window_t *w);                // bytes its app holds for it, for the Tasks window
     int dlg_result;                 // for modal loops
     bool dlg_done;
+
+    // time spent for it (wm_win_cpu): in the GUI task, and in its helper tasks that have ended
+    uint64_t cpu_gui_us, cpu_helper_us, cpu_prev_us, cpu_prev_at;
+    int cpu_pct;
 };
 
 window_t *wm_create(const char *title, int w, int h, uint16_t flags);  // client size; centred, hidden until wm_show
@@ -111,6 +116,16 @@ uint32_t wm_fps(void);                 // compositor flushes in the last second
 typedef void (*timer_cb_t)(void *arg);
 int  timer_add(int period_ms, bool repeat, timer_cb_t cb, void *arg);
 void timer_del(int id);
+void timer_owner(int id, window_t *w);  // its time counts for w in the Tasks window (default: the system)
+
+// Time per window, for the Tasks window. Built-in apps all run in the GUI task, so the window manager
+// keeps track of which window it is working for: painting it, its input, its timers, its menus. Helper
+// tasks an app starts are added by registering them; each one reports in just before it ends.
+void wm_acct_push(window_t *w);         // GUI task: work for w (NULL = the system) starts...
+void wm_acct_pop(void);                 // ...and ends
+void wm_acct_task(window_t *w, void *task);   // GUI task: a task just created that works for w
+void wm_acct_task_end(void);            // in such a task, just before vTaskDelete(NULL)
+int  wm_win_cpu(window_t *w);           // percent of both cores since the previous call (once a second)
 
 // Clipboard (text)
 void clip_set(const char *s, int len);

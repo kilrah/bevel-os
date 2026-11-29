@@ -827,11 +827,21 @@ static void br_update_buttons(browser_t *b)
     ui_set_text(b->b_reload, b->loading ? "Stop" : "&Reload");
 }
 
+static void load_done_work(load_t *l, browser_t *b);
+
+// The page arrived (GUI task, from the load task): laying it out counts for the browser window.
 static void load_done(void *arg)
 {
     load_t *l = arg;
     browser_t *b = s_br;
     if (!b || l->gen != b->gen) { free(l->body); free(l); return; }
+    wm_acct_push(b->win);
+    load_done_work(l, b);
+    wm_acct_pop();
+}
+
+static void load_done_work(load_t *l, browser_t *b)
+{
     b->loading = false;
     wm_busy(false);
     if (l->status < 0) {
@@ -876,6 +886,7 @@ static void load_task(void *arg)
     l->status = net_fetch(l->url, &l->body, &l->len, l->ctype, sizeof(l->ctype), l->final_url, sizeof(l->final_url), MAX_PAGE,
                           b ? &b->cancel : NULL, b ? &b->progress : NULL);
     ev_call(load_done, l);
+    wm_acct_task_end();
     vTaskDelete(NULL);
 }
 
@@ -932,9 +943,12 @@ static void br_go(browser_t *b, const char *url_in, bool push)
             strlcpy(l->url, url, sizeof(l->url));
             b->cancel = false; b->progress = 0; b->loading = true;
             wm_busy(true);
-            if (xTaskCreatePinnedToCore(load_task, "fetch", 8192, l, 3, NULL, SYS_CORE) != pdPASS) {
+            TaskHandle_t t = NULL;
+            if (xTaskCreatePinnedToCore(load_task, "fetch", 8192, l, 3, &t, SYS_CORE) != pdPASS) {
                 free(l); b->loading = false; wm_busy(false);
                 br_error_page(b, net_error_text(-5));
+            } else {
+                wm_acct_task(b->win, t);
             }
         }
     }
@@ -1089,6 +1103,14 @@ static const menu_item_t bm_marks[] = {
 };
 static const menu_item_t bm_bar[] = {{"&File", 0, bm_file, NULL, 0}, {"&Go", 0, bm_go, NULL, 0}, {"&Bookmarks", 0, bm_marks, NULL, 0}, {NULL, 0, NULL, NULL, 0}};
 
+// the page as it came, its text, its layout and its links (not the link strings themselves)
+static uint32_t br_mem(window_t *w)
+{
+    browser_t *b = w->user;
+    if (!b) return 0;
+    return sizeof(browser_t) + b->src_len + b->text_cap + b->box_cap * sizeof(box_t) + b->link_cap * sizeof(char *);
+}
+
 void app_browser(const char *arg)
 {
     if (s_br) { wm_activate(s_br->win); if (arg && arg[0]) br_go(s_br, arg, true); return; }
@@ -1114,9 +1136,11 @@ void app_browser(const char *arg)
     w->on_key = br_key;
     w->on_resize = br_resize;
     w->on_destroy = br_destroy;
+    w->on_mem = br_mem;
     w->min_w = 360; w->min_h = 200;
     w->focus = b->view;
     b->timer = timer_add(300, true, br_tick, NULL);
+    timer_owner(b->timer, w);
     wm_show(w);
     net_boot();
     br_go(b, (arg && arg[0]) ? arg : "about:home", true);
