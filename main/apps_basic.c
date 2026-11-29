@@ -12,6 +12,7 @@
 #include "esp_psram.h"
 #include "esp_flash.h"
 #include "net.h"
+#include "sysstats.h"
 
 // ================================================================ System information
 
@@ -90,11 +91,11 @@ void app_system(const char *arg)
 // ================================================================ Task list
 
 static window_t *s_tl;
-static widget_t *s_tl_list;
+static widget_t *s_tl_list, *s_tl_perf;
 static int s_tl_timer;
 static window_t *s_tl_wins[24];
 static int s_tl_n;
-static char s_tl_mem[24][16];
+static char s_tl_mem[24][16], s_tl_cpu[24][8];
 
 static void tl_refresh(void *arg)
 {
@@ -105,11 +106,90 @@ static void tl_refresh(void *arg)
         s_tl_wins[n] = w;
         int kb = os_task_mem_kb(w->task_id);
         if (kb >= 0) snprintf(s_tl_mem[n], 16, "%d KB", kb); else strcpy(s_tl_mem[n], "(system)");
+        int cpu = os_task_cpu(w->task_id);
+        if (cpu >= 0) snprintf(s_tl_cpu[n], 8, "%d%%", cpu); else s_tl_cpu[n][0] = 0;
         n++;
     }
     s_tl_n = n;
     ui_listview_set_count(s_tl_list, n);
+    ui_invalidate(s_tl_list);
+    ui_invalidate(s_tl_perf);
 }
+
+// The Performance panel: a minute of load for each core, memory, the caches.
+#define PERF_W 380
+#define PERF_H 172
+
+static void perf_graph(gfx_t *g, int x, int y, int w, int h, const uint8_t *hist, int samples)
+{
+    gfx_fill(g, x, y, w, h, C_BLACK);
+    for (int q = 1; q < 4; q++) gfx_hline(g, x, y + h * q / 4, w, C_DKGREEN);
+    for (int i = SYSSTATS_HISTORY - samples; i < SYSSTATS_HISTORY; i++) {
+        int x0 = x + i * w / SYSSTATS_HISTORY, x1 = x + (i + 1) * w / SYSSTATS_HISTORY;
+        int bh = (hist[i] * (h - 1) + 50) / 100;
+        if (bh > 0) gfx_fill(g, x0, y + h - bh, x1 - x0 - (x1 - x0 > 2), bh, C_GREEN);
+    }
+    ui_draw_sunken(g, x - 2, y - 2, w + 4, h + 4);
+}
+
+// Used part of a sunken bar, and "312 of 500 KB used" after it.
+static void perf_mem(gfx_t *g, int y, const char *label, uint32_t total, uint32_t free_b, uint32_t block, uint32_t min_b, bool mb)
+{
+    char t[80];
+    gfx_text(g, 0, y, label, -1, FONT_UI, C_TEXT);
+    int bx = 96, bw = 120, used = total > free_b ? total - free_b : 0;
+    gfx_fill(g, bx, y + 1, bw, 11, C_WHITE);
+    if (total) gfx_fill(g, bx, y + 1, (int)((uint64_t)used * bw / total), 11, C_NAVY);
+    ui_draw_sunken(g, bx - 2, y - 1, bw + 4, 15);
+    if (mb) snprintf(t, sizeof(t), "%u.%u of %u.%u MB used", (unsigned)(used >> 20), (unsigned)((used >> 10) * 10 >> 10) % 10,
+                     (unsigned)(total >> 20), (unsigned)((total >> 10) * 10 >> 10) % 10);
+    else snprintf(t, sizeof(t), "%u of %u KB used", (unsigned)(used >> 10), (unsigned)(total >> 10));
+    gfx_text(g, bx + bw + 8, y, t, -1, FONT_UI, C_NAVY);
+    snprintf(t, sizeof(t), "Largest free block %u KB, lowest free %u KB", (unsigned)(block >> 10), (unsigned)(min_b >> 10));
+    gfx_text(g, bx, y + 16, t, -1, FONT_UI, C_DKGREY);
+}
+
+static void hit_text(char *out, int n, const char *name, int pm)
+{
+    if (pm < 0) snprintf(out, n, "%s -", name);
+    else snprintf(out, n, "%s %d.%d%%", name, pm / 10, pm % 10);
+}
+
+static void perf_paint(widget_t *w, gfx_t *g)
+{
+    const sysstats_t *s = sysstats();
+    char t[96];
+    gfx_fill(g, 0, 0, w->r.w, w->r.h, C_FACE);
+    for (int c = 0; c < SYSSTATS_CORES; c++) {
+        int y = c * 38 + 2;
+        snprintf(t, sizeof(t), "CPU %d", c);
+        gfx_text(g, 0, y + 2, t, -1, FONT_UI_BOLD, C_TEXT);
+        snprintf(t, sizeof(t), "%d%%", s->load[c]);
+        gfx_text(g, 0, y + 18, t, -1, FONT_UI, C_NAVY);
+        perf_graph(g, 54, y, PERF_W - 56, 32, s->hist[c], s->samples);
+    }
+    int y = 82;
+    perf_mem(g, y, "Internal RAM", s->int_total, s->int_free, s->int_block, s->int_min, false);
+    perf_mem(g, y + 36, "PSRAM", s->ext_total, s->ext_free, s->ext_block, s->ext_min, true);
+    y += 72;
+    gfx_text(g, 0, y, "Cache hits", -1, FONT_UI, C_TEXT);
+#if CONFIG_IDF_TARGET_ESP32P4
+    if (s->have_cache) {
+        char a[24], b[24], c[24];
+        hit_text(a, sizeof(a), "L1 code", s->l1i_hit);
+        hit_text(b, sizeof(b), "L1 data", s->l1d_hit);
+        hit_text(c, sizeof(c), "L2", s->l2_hit);
+        snprintf(t, sizeof(t), "%s   %s   %s", a, b, c);
+    } else {
+        strcpy(t, "measuring...");
+    }
+#else
+    snprintf(t, sizeof(t), "not measured (%u KB code, %u KB data cache)",
+             (unsigned)(CONFIG_ESP32S3_INSTRUCTION_CACHE_SIZE / 1024), (unsigned)(CONFIG_ESP32S3_DATA_CACHE_SIZE / 1024));
+#endif
+    gfx_text(g, 96, y, t, -1, FONT_UI, C_NAVY);
+}
+static const canvas_ops_t perf_ops = {perf_paint, NULL, NULL};
 
 static void tl_get(widget_t *lv, int i, lv_item_t *it)
 {
@@ -117,7 +197,8 @@ static void tl_get(widget_t *lv, int i, lv_item_t *it)
     it->text = w->title;
     it->icon = w->icon;
     it->col[0] = (w->flags & WIN_HUNG) ? "Not responding" : (w->flags & WIN_MINIMIZED) ? "Minimised" : "Running";
-    it->col[1] = s_tl_mem[i];
+    it->col[1] = s_tl_cpu[i];
+    it->col[2] = s_tl_mem[i];
 }
 
 static window_t *tl_selected(void)
@@ -149,17 +230,21 @@ static void tl_destroy(window_t *w) { timer_del(s_tl_timer); s_tl = NULL; }
 void app_tasks(const char *arg)
 {
     if (s_tl) { wm_activate(s_tl); return; }
-    window_t *w = wm_create("Tasks", 380, 250, WIN_DIALOG);
+    sysstats_start();
+    window_t *w = wm_create("Tasks", 420, 400, WIN_DIALOG);
     w->icon = &icon16_tasks;
-    ui_label(w, 10, 8, 360, 14, "&Running tasks:");
-    s_tl_list = ui_listview(w, 10, 26, 360, 180, tl_get);
-    static const char *const titles[] = {"Task", "Status", "Memory"};
-    static const int widths[] = {190, 100, 66};
-    ui_listview_columns(s_tl_list, 3, titles, widths);
+    ui_label(w, 10, 8, 400, 14, "&Running tasks:");
+    s_tl_list = ui_listview(w, 10, 26, 400, 124, tl_get);
+    static const char *const titles[] = {"Task", "Status", "CPU", "Memory"};
+    static const int widths[] = {170, 96, 50, 76};
+    ui_listview_columns(s_tl_list, 4, titles, widths);
     s_tl_list->on_action = tl_list_action;
-    ui_button(w, 10, 216, 90, 24, "&Switch To", tl_switch);
-    ui_button(w, 108, 216, 90, 24, "&End Task", tl_end);
-    widget_t *c = ui_button(w, 292, 216, 78, 24, "Close", tl_close);
+    ui_groupbox(w, 10, 158, 400, PERF_H + 30, "Performance");
+    s_tl_perf = ui_canvas(w, 20, 178, PERF_W, PERF_H, &perf_ops, false);
+    int by = 158 + PERF_H + 30 + 10;
+    ui_button(w, 10, by, 90, 24, "&Switch To", tl_switch);
+    ui_button(w, 108, by, 90, 24, "&End Task", tl_end);
+    widget_t *c = ui_button(w, 332, by, 78, 24, "Close", tl_close);
     w->cancel_btn = c;
     w->on_destroy = tl_destroy;
     s_tl = w;

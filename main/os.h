@@ -33,6 +33,7 @@ uint32_t os_uptime_ms(void);
 void os_disk_summary(char *buf, int n);     // the internal drive: "9.1 MB free of 11.9 MB (flash)"
 void os_sd_summary(char *buf, int n);       // "1.9 GB free of 3.7 GB" / "no card"
 int  os_task_mem_kb(int task_id);           // -1 for system windows
+int  os_task_cpu(int task_id);              // percent of both cores since the last call; -1 for system windows
 bool os_task_kill(int task_id);             // false if task_id is not a loaded app
 
 // storage.c

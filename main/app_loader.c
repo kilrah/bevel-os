@@ -44,6 +44,7 @@
 #include "fsutil.h"
 #include "comp.h"
 #include "usb_media.h"
+#include "sysstats.h"
 #include "../apps/bevel.h"
 
 #define MAX_APPS 4
@@ -80,6 +81,8 @@ typedef struct {
     FILE *files[MAX_APP_FILES];
     uint32_t mem_bytes, image_bytes;
     uint32_t crash_cause, crash_pc, crash_addr;
+    uint64_t cpu_rt, cpu_at;    // both tasks' run time, and when it was read (os_task_cpu)
+    int cpu_pct;
 } app_t;
 
 static app_t s_apps[MAX_APPS];
@@ -1004,6 +1007,25 @@ void app_stack_report(void)
         if (s_apps[i].used && s_apps[i].task)
             serial_printf("app %s: %u bytes of stack never used\n", s_apps[i].name,
                           (unsigned)uxTaskGetStackHighWaterMark(s_apps[i].task));
+}
+
+// Share of the whole processor (both cores) the program's two tasks used since the previous call,
+// which the Tasks window makes once a second; the first call gives 0.
+int os_task_cpu(int task_id)
+{
+    app_t *a = app_by_id(task_id);
+    if (!a) return -1;
+    uint64_t now = sysstats_now_us();
+    uint64_t rt = sysstats_task_runtime(a->task) + sysstats_task_runtime(a->worker);
+    if (a->cpu_at && now - a->cpu_at >= 200000) {
+        int pct = (int)((rt - a->cpu_rt) * 100 / ((now - a->cpu_at) * SYSSTATS_CORES));
+        a->cpu_pct = pct < 0 ? 0 : pct > 100 ? 100 : pct;
+    } else if (a->cpu_at) {
+        return a->cpu_pct;      // asked again too soon: keep the last answer and its starting point
+    }
+    a->cpu_rt = rt;
+    a->cpu_at = now;
+    return a->cpu_pct;
 }
 
 int os_task_mem_kb(int task_id)

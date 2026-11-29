@@ -1,0 +1,120 @@
+// Live system figures for the Tasks window (sysstats.h).
+//
+// Load per core: FreeRTOS keeps the run time of every task (CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS,
+// clocked by esp_timer in microseconds), so what a core's idle task did not get in the last second is
+// how busy that core was. Memory comes from the heap. The P4's cache controller has hit and miss
+// counters for each bus into its L1 instruction and data caches and into the shared L2 cache; they
+// are switched on here and read as differences, so a counter that wraps between two samples costs
+// nothing. The S3 has no such counters.
+#include <string.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/idf_additions.h"
+#include "esp_heap_caps.h"
+#include "esp_timer.h"
+#include "sysstats.h"
+#include "wm.h"
+#if CONFIG_IDF_TARGET_ESP32P4
+#include "soc/cache_struct.h"
+#endif
+
+static sysstats_t s_st;
+static bool s_started;
+static uint64_t s_last_us, s_last_idle[SYSSTATS_CORES];
+
+uint64_t sysstats_now_us(void) { return (uint64_t)esp_timer_get_time(); }
+
+uint64_t sysstats_task_runtime(void *task_handle)
+{
+    if (!task_handle) return 0;
+    TaskStatus_t st;
+    vTaskGetInfo(task_handle, &st, pdFALSE, eRunning);   // eRunning: do not work out the state
+    return st.ulRunTimeCounter;
+}
+
+const sysstats_t *sysstats(void) { return &s_st; }
+
+#if CONFIG_IDF_TARGET_ESP32P4
+typedef struct { uint32_t l1i_hit, l1i_miss, l1d_hit, l1d_miss, l2_hit, l2_miss; } cache_cnt_t;
+static cache_cnt_t s_last_cache;
+
+static void cache_read(cache_cnt_t *c)
+{
+    c->l1i_hit = CACHE.l1_ibus0_acs_hit_cnt.val + CACHE.l1_ibus1_acs_hit_cnt.val
+               + CACHE.l1_ibus2_acs_hit_cnt.val + CACHE.l1_ibus3_acs_hit_cnt.val;
+    c->l1i_miss = CACHE.l1_ibus0_acs_miss_cnt.val + CACHE.l1_ibus1_acs_miss_cnt.val
+                + CACHE.l1_ibus2_acs_miss_cnt.val + CACHE.l1_ibus3_acs_miss_cnt.val;
+    c->l1d_hit = CACHE.l1_dbus0_acs_hit_cnt.val + CACHE.l1_dbus1_acs_hit_cnt.val
+               + CACHE.l1_dbus2_acs_hit_cnt.val + CACHE.l1_dbus3_acs_hit_cnt.val;
+    c->l1d_miss = CACHE.l1_dbus0_acs_miss_cnt.val + CACHE.l1_dbus1_acs_miss_cnt.val
+                + CACHE.l1_dbus2_acs_miss_cnt.val + CACHE.l1_dbus3_acs_miss_cnt.val;
+    c->l2_hit = CACHE.l2_ibus0_acs_hit_cnt.val + CACHE.l2_ibus1_acs_hit_cnt.val
+              + CACHE.l2_ibus2_acs_hit_cnt.val + CACHE.l2_ibus3_acs_hit_cnt.val
+              + CACHE.l2_dbus0_acs_hit_cnt.val + CACHE.l2_dbus1_acs_hit_cnt.val
+              + CACHE.l2_dbus2_acs_hit_cnt.val + CACHE.l2_dbus3_acs_hit_cnt.val;
+    c->l2_miss = CACHE.l2_ibus0_acs_miss_cnt.val + CACHE.l2_ibus1_acs_miss_cnt.val
+               + CACHE.l2_ibus2_acs_miss_cnt.val + CACHE.l2_ibus3_acs_miss_cnt.val
+               + CACHE.l2_dbus0_acs_miss_cnt.val + CACHE.l2_dbus1_acs_miss_cnt.val
+               + CACHE.l2_dbus2_acs_miss_cnt.val + CACHE.l2_dbus3_acs_miss_cnt.val;
+}
+
+static int per_mille(uint32_t hit, uint32_t miss, uint32_t *acc)
+{
+    *acc = hit + miss;
+    return *acc ? (int)((uint64_t)hit * 1000 / *acc) : -1;
+}
+#endif
+
+static void sample(void *arg)
+{
+    uint64_t now = sysstats_now_us();
+    uint64_t span = now - s_last_us;
+    for (int c = 0; c < SYSSTATS_CORES; c++) {
+        uint64_t idle = ulTaskGetIdleRunTimeCounterForCore(c);
+        int busy = span ? 100 - (int)((idle - s_last_idle[c]) * 100 / span) : 0;
+        busy = busy < 0 ? 0 : busy > 100 ? 100 : busy;
+        s_last_idle[c] = idle;
+        s_st.load[c] = busy;
+        memmove(s_st.hist[c], s_st.hist[c] + 1, SYSSTATS_HISTORY - 1);
+        s_st.hist[c][SYSSTATS_HISTORY - 1] = busy;
+    }
+    s_last_us = now;
+    if (s_st.samples < SYSSTATS_HISTORY) s_st.samples++;
+    s_st.tasks = (int)uxTaskGetNumberOfTasks();
+
+    s_st.int_total = heap_caps_get_total_size(MALLOC_CAP_INTERNAL);
+    s_st.int_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    s_st.int_min = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL);
+    s_st.int_block = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+    s_st.ext_total = heap_caps_get_total_size(MALLOC_CAP_SPIRAM);
+    s_st.ext_free = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+    s_st.ext_min = heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM);
+    s_st.ext_block = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM);
+
+#if CONFIG_IDF_TARGET_ESP32P4
+    cache_cnt_t c;
+    cache_read(&c);
+    s_st.l1i_hit = per_mille(c.l1i_hit - s_last_cache.l1i_hit, c.l1i_miss - s_last_cache.l1i_miss, &s_st.l1i_acc);
+    s_st.l1d_hit = per_mille(c.l1d_hit - s_last_cache.l1d_hit, c.l1d_miss - s_last_cache.l1d_miss, &s_st.l1d_acc);
+    s_st.l2_hit = per_mille(c.l2_hit - s_last_cache.l2_hit, c.l2_miss - s_last_cache.l2_miss, &s_st.l2_acc);
+    s_last_cache = c;
+    s_st.have_cache = true;
+#endif
+}
+
+void sysstats_start(void)
+{
+    if (s_started) return;
+    s_started = true;
+#if CONFIG_IDF_TARGET_ESP32P4
+    CACHE.l1_cache_acs_cnt_ctrl.val |= 0xFF;        // l1_ibus0..3, l1_dbus0..3 cnt_ena
+    CACHE.l2_cache_acs_cnt_ctrl.val |= 0xFF00;      // l2_ibus0..3, l2_dbus0..3 cnt_ena
+    cache_read(&s_last_cache);
+#endif
+    s_last_us = sysstats_now_us();
+    for (int c = 0; c < SYSSTATS_CORES; c++) s_last_idle[c] = ulTaskGetIdleRunTimeCounterForCore(c);
+    sample(NULL);
+    s_st.samples = 0;           // the first sample spans no time: start the history after it
+    s_st.have_cache = false;
+    timer_add(1000, true, sample, NULL);
+}
