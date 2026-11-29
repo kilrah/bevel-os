@@ -120,6 +120,7 @@ uint16_t *disp_overlay_px(int id, int *w, int *h);  // always NULL
 #endif
 void disp_overlay_place(int id, int x, int y);      // screen position of the surface's top-left pixel
 void disp_overlay_update(int id);                   // its pixels changed: show them (any task)
+void disp_overlay_update_rect(int id, int x, int y, int w, int h);   // the same for part of it (surface coordinates)
 void disp_overlay_free(int id);
 
 #if DISP_HAS_BACKLIGHT

@@ -9,7 +9,7 @@
 #pragma once
 #include <stdint.h>
 
-#define BEVEL_API_VERSION 3
+#define BEVEL_API_VERSION 4
 #define BV_RGB(r, g, b) ((uint8_t)((((b) & 3) << 4) | (((g) & 3) << 2) | ((r) & 3)))  // each 0..3
 
 // BV_MOUSE_DOWN: repeat is the click count (2 = double click). BV_WHEEL (version 3): BV_WHEEL_STEPS(ev)
@@ -126,6 +126,11 @@ typedef struct bevel_api {
     int  (*cd_read)(uint32_t id, uint32_t lba, int sectors, void *buf);      // 0, BV_CD_ERROR or BV_CD_CHANGED; <= 64 sectors
     int  (*cd_text)(uint32_t id, int track, int field, char *buf, int size); // CD-TEXT (track 0 = the album), length or 0
     int  (*cd_eject)(void);                                                  // opens the tray; 0 on success
+    // ---- API version 4 ----
+    // flush16 for part of the layer only: much cheaper when a small area changed. The layer keeps its
+    // pixels, and the system shows them again by itself when the window moves or is uncovered, so a
+    // program only flushes what it has drawn.
+    void (*flush16_rect)(int x, int y, int w, int h);
 } bevel_api_t;
 
 int app_main(const bevel_api_t *os, const char *arg);

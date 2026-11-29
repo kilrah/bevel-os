@@ -1133,13 +1133,18 @@ static void small_lcd(int x, int y, int w, const char *s, int right)
     text_clip(right ? x + w - 3 - text_w(s) : x + 3, y + 2, s, K_GREEN, x, x + w);
 }
 
+static int info_kbps(void)
+{
+    int ci = find_uid(cur_uid);
+    int vbr = ci >= 0 && items[ci].path && has_ext(items[ci].path, "mp3") && w_kbps;   // an MP3's rate as it plays
+    return vbr ? w_kbps : cur_kbps;
+}
+
 static void draw_info(void)
 {
     vgrad(TTL_X - 1, INFO_Y - 2, W - TTL_X - 6, 20, mix(K_FACE_T, K_FACE_B, 60), mix(K_FACE_T, K_FACE_B, 100));
     char b[16];
-    int on = state != ST_STOP, ci = find_uid(cur_uid);
-    int vbr = ci >= 0 && items[ci].path && has_ext(items[ci].path, "mp3") && w_kbps;   // an MP3's rate as it plays
-    int kbps = vbr ? w_kbps : cur_kbps;
+    int on = state != ST_STOP, kbps = info_kbps();
     snprintf(b, sizeof(b), "%d", kbps);
     small_lcd(TTL_X, INFO_Y, 38, on ? b : "", 1);
     text(TTL_X + 42, INFO_Y + 2, "kbps", K_LABEL);
@@ -1183,16 +1188,23 @@ static void draw_sliders(void)
     draw_button(B_VIS);
 }
 
+#define SEEK_TW 30
+static int seek_thumb_x(void)       // -1: no thumb
+{
+    if (state == ST_STOP || cur_secs <= 0) return -1;
+    int ms = seek_drag >= 0 ? seek_drag : cur_ms;
+    int x = SEEK_X + (int)((int64_t)ms * (SEEK_W - SEEK_TW) / (cur_secs * 1000LL));
+    return clampi(x, SEEK_X, SEEK_X + SEEK_W - SEEK_TW);
+}
+
 static void draw_seek(void)
 {
     vgrad(SEEK_X - 2, SEEK_Y - 3, SEEK_W + 4, SEEK_H + 6, mix(K_FACE_T, K_FACE_B, 150), mix(K_FACE_T, K_FACE_B, 180));
     sunken(SEEK_X, SEEK_Y + 2, SEEK_W, SEEK_H - 4, C(14, 14, 20));
-    if (state == ST_STOP || cur_secs <= 0) return;
-    int ms = seek_drag >= 0 ? seek_drag : cur_ms;
-    int tw = 30, x = SEEK_X + (int)((int64_t)ms * (SEEK_W - tw) / (cur_secs * 1000LL));
-    x = clampi(x, SEEK_X, SEEK_X + SEEK_W - tw);
+    int x = seek_thumb_x();
+    if (x < 0) return;
     if (x > SEEK_X + 1) fill(SEEK_X + 1, SEEK_Y + 4, x - SEEK_X - 1, SEEK_H - 8, C(60, 60, 110));
-    thumb(x, SEEK_Y, tw, SEEK_H, K_GOLD, K_GOLD_D);
+    thumb(x, SEEK_Y, SEEK_TW, SEEK_H, K_GOLD, K_GOLD_D);
 }
 
 static void draw_logo(void)
@@ -1278,6 +1290,115 @@ static void draw_playlist(void)
     strip(PLS_Y, "PLAYLIST");
     draw_list();
     draw_bottom();
+}
+
+// --- redrawing only what changed
+//
+// The whole window is drawn once, at the start. After that each part that can change has a key: a
+// hash of everything its picture depends on. Every frame the keys are worked out again, and only the
+// parts whose key moved are drawn and shown (flush16_rect), so a stopped player with nothing going on
+// draws nothing at all. The system shows the layer again by itself when the window moves or comes
+// back from under another one. Each draw_* function paints its own background, so a part can be
+// drawn alone and still look as it does in the full picture; the parts do not overlap.
+
+enum { R_LCD, R_TITLE, R_INFO, R_SLIDERS, R_SEEK, R_BUTTONS, R_LIST, R_BOTTOM, R_COUNT };
+static uint32_t region_key[R_COUNT];
+
+static uint32_t hadd(uint32_t h, uint32_t v) { return (h ^ v) * 16777619u; }     // FNV-1a, a word at a time
+static uint32_t hstr(uint32_t h, const char *s) { while (s && *s) h = hadd(h, (uint8_t)*s++); return h; }
+
+static uint32_t key_lcd(void)
+{
+    int ms = seek_drag >= 0 ? seek_drag : cur_ms;
+    uint32_t h = hadd(hadd(2166136261u, state), ms / 1000);
+    h = hadd(hadd(hadd(h, show_remaining), cur_secs), seek_drag >= 0);
+    h = hadd(h, vis_mode);
+    if (vis_mode == 0) for (int b = 0; b < NBARS; b++) h = hadd(hadd(h, (int)bar_h[b]), (int)peak_h[b]);
+    else if (vis_mode == 1) for (int i = 0; i < VIS_W; i++) h = hadd(h, (uint16_t)scope[i]);
+    return h;
+}
+
+static uint32_t key_title(void)
+{
+    if (message[0] && os->ticks_ms() < message_until) return hstr(1, message);
+    char s[200];
+    current_title(s, sizeof(s));
+    uint32_t h = hstr(2, s);
+    if (text_w(s) > TTL_W - 8) h = hadd(h, scroll_px % (text_w(s) + text_w("  ***  ")));   // running round
+    return h;
+}
+
+static uint32_t key_list(void)
+{
+    uint32_t h = hadd(hadd(hadd(3, top_row), sel), n_items);
+    h = hadd(hadd(h, find_uid(cur_uid)), state != ST_STOP);
+    for (int r = 0; r < ROWS && top_row + r < n_items; r++) {
+        const item_t *it = &items[top_row + r];
+        h = hadd(hadd(hstr(h, it->title), it->secs), it->bad);
+    }
+    return h;
+}
+
+static uint32_t key_bottom(void)
+{
+    int unknown, total = total_secs(&unknown);
+    int i = find_uid(cur_uid);
+    uint32_t h = hadd(hadd(hadd(4, total), unknown), n_items);
+    h = hadd(h, i >= 0 ? items[i].secs : -2);
+    return hadd(h, pressed >= B_ADD ? pressed : -1);
+}
+
+// check_lists: the playlist may have changed (an event, a scan, a CD); the bottom row's total walks
+// the whole list, so it is only worked out then.
+static void keys_now(uint32_t *k, int check_lists)
+{
+    k[R_LCD] = key_lcd();
+    k[R_TITLE] = key_title();
+    k[R_INFO] = hadd(hadd(hadd(hadd(5, state != ST_STOP), info_kbps()), cur_rate), cur_channels);
+    k[R_SLIDERS] = hadd(hadd(hadd(hadd(6, volume), balance), vis_mode), pressed == B_VIS);
+    k[R_SEEK] = hadd(7, seek_thumb_x());
+    k[R_BUTTONS] = hadd(hadd(hadd(8, pressed <= B_REP ? pressed : -1), shuffle), repeat_on);
+    k[R_LIST] = key_list();
+    k[R_BOTTOM] = check_lists ? key_bottom() : region_key[R_BOTTOM];
+}
+
+static void refresh(int check_lists)
+{
+    uint32_t k[R_COUNT];
+    keys_now(k, check_lists);
+    for (int r = 0; r < R_COUNT; r++) {
+        if (k[r] == region_key[r]) continue;
+        region_key[r] = k[r];
+        switch (r) {
+        case R_LCD: draw_lcd(); os->flush16_rect(LCD_X - 1, LCD_Y - 1, LCD_W + 2, LCD_H + 2); break;
+        case R_TITLE: draw_title(); os->flush16_rect(TTL_X - 1, TTL_Y - 1, TTL_W + 2, TTL_H + 2); break;
+        case R_INFO: draw_info(); os->flush16_rect(TTL_X - 1, INFO_Y - 2, W - TTL_X - 6, 20); break;
+        case R_SLIDERS: {
+            draw_sliders();
+            int x0 = VOL_X - 2, x1 = btns[B_VIS].x + btns[B_VIS].w + 1;
+            os->flush16_rect(x0, SLD_Y - 4, x1 - x0, 20);
+            break;
+        }
+        case R_SEEK: draw_seek(); os->flush16_rect(SEEK_X - 2, SEEK_Y - 3, SEEK_W + 4, SEEK_H + 6); break;
+        case R_BUTTONS: {
+            for (int i = B_PREV; i <= B_REP; i++) draw_button(i);
+            int x0 = btns[B_PREV].x - 1, x1 = btns[B_REP].x + btns[B_REP].w + 1;
+            os->flush16_rect(x0, BTN_Y - 1, x1 - x0, BTN_H + 2);
+            break;
+        }
+        case R_LIST: draw_list(); os->flush16_rect(LIST_X - 1, LIST_Y - 1, LIST_W + SB_W + 4, LIST_H + 2); break;
+        case R_BOTTOM: draw_bottom(); os->flush16_rect(0, BOT_Y - 3, W, H - BOT_Y + 3); break;
+        }
+    }
+}
+
+// The whole window, and the keys it was drawn with.
+static void draw_all(void)
+{
+    draw_main();
+    draw_playlist();
+    os->flush16();
+    keys_now(region_key, 1);
 }
 
 // ================================================================ analyser
@@ -1965,7 +2086,7 @@ static void set_window_title(void)
 int app_main(const bevel_api_t *api, const char *arg)
 {
     os = api;
-    if (os->version < 3) { os->msgbox("Player", "This player needs a newer version of Bevel OS.", BV_MB_OK); return 0; }
+    if (os->version < 4) { os->msgbox("Player", "This player needs a newer version of Bevel OS.", BV_MB_OK); return 0; }
     if (os->stream_open(44100, 2)) {
         os->msgbox("Player", "The sound output cannot be used: this computer has none, or four programs are playing already.", BV_MB_OK);
         return 0;
@@ -1992,9 +2113,7 @@ int app_main(const bevel_api_t *api, const char *arg)
         os->stream_close();
         return 0;
     }
-    draw_main();
-    draw_playlist();
-    os->flush16();
+    draw_all();
 
     uint32_t last_frame = 0, last_scroll = 0;
     for (;;) {
@@ -2023,13 +2142,10 @@ int app_main(const bevel_api_t *api, const char *arg)
         if (!all && scan_one()) list_dirty = 1;
         uint32_t now = os->ticks_ms();
         if (now - last_scroll >= 60) { scroll_px += 2; last_scroll = now; }
-        if (all || list_dirty) { draw_playlist(); }
-        if (all || now - last_frame >= 33) {
+        // at most 30 times a second, or at once after input; only the parts that changed are drawn
+        if (all || list_dirty || now - last_frame >= 33) {
             last_frame = now;
-            draw_main();
-            os->flush16();
-        } else if (list_dirty) {
-            os->flush16();
+            refresh(all || list_dirty);
         }
         set_window_title();
     }

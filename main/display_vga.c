@@ -88,6 +88,7 @@ uint16_t *disp_overlay_px(int id, int *w, int *h)
 }
 void disp_overlay_place(int id, int x, int y) { (void)id; (void)x; (void)y; }
 void disp_overlay_update(int id) { (void)id; }
+void disp_overlay_update_rect(int id, int x, int y, int w, int h) { (void)id; (void)x; (void)y; (void)w; (void)h; }
 void disp_overlay_free(int id) { (void)id; }
 
 int disp_wait_rows(int y0, int y1, int est_us) { return vga_wait_rows(y0, y1, est_us); }

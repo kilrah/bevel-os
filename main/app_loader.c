@@ -447,6 +447,11 @@ static void api_flush16(void)
     app_t *a = cur_app();
     if (a && a->overlay >= 0) disp_overlay_update(a->overlay);
 }
+static void api_flush16_rect(int x, int y, int w, int h)
+{
+    app_t *a = cur_app();
+    if (a && a->overlay >= 0) disp_overlay_update_rect(a->overlay, x, y, w, h);
+}
 
 // --- API version 3: the music stream, a second thread, file dialogs, folders, audio CDs
 
@@ -800,6 +805,7 @@ static const bevel_api_t s_api = {
     api_stream_open, api_stream_write, api_stream_queued, api_stream_pause, api_stream_flush, api_stream_level,
     api_stream_close, api_thread_start, api_thread_running, api_file_dialog, api_dir_list, api_single_instance,
     api_open_next, api_cd_disc, api_cd_read, api_cd_text, api_cd_eject,
+    api_flush16_rect,
 };
 
 // ---------------------------------------------------------------- lifecycle

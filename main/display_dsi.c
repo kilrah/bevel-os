@@ -380,6 +380,20 @@ void disp_overlay_update(int id)
     xSemaphoreGive(s_lock);
 }
 
+// Part of it, in the surface's own coordinates (clipped to it)
+void disp_overlay_update_rect(int id, int x, int y, int w, int h)
+{
+    if (id < 0 || id >= DISP_OVERLAYS || !s_pfb) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    overlay_t *o = &s_ov[id];
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (o->px && x + w > o->w) w = o->w - x;
+    if (o->px && y + h > o->h) h = o->h - y;
+    if (o->px && w > 0 && h > 0) present_locked(o->x + x, o->y + y, w, h);
+    xSemaphoreGive(s_lock);
+}
+
 void disp_overlay_free(int id)
 {
     if (id < 0 || id >= DISP_OVERLAYS || !s_ov[id].px) return;
