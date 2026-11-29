@@ -472,6 +472,30 @@ static void api_stream_flush(void) { audio_stream_flush(cur_app()); }
 static void api_stream_level(int volume, int pan) { audio_stream_level(cur_app(), volume, pan); }
 static void api_stream_close(void) { audio_stream_close(cur_app()); }
 
+// Which core a new task of a program goes on. On the S3, core 1 belongs to the VGA scan-out and the
+// GUI (docs/PERF.md), so programs stay on SYS_CORE. On the P4 the panel needs no CPU, so each task is
+// pinned to the core that was less busy over the last second; a task that is only just starting has
+// not shown up in that figure yet, so the cores that received one in the last two seconds count as
+// busier. Pinned rather than left free because the port pins a task to whichever core it is on when
+// it first uses the FPU (the player's spectrum does at once), which would put most of them on one.
+static int app_core(void)
+{
+#if CONFIG_IDF_TARGET_ESP32P4
+    static uint32_t s_given_ms[SYSSTATS_CORES];
+    const sysstats_t *s = sysstats();
+    uint32_t now = os_uptime_ms();
+    int best = SYS_CORE, best_score = 1 << 30;
+    for (int c = 0; c < SYSSTATS_CORES; c++) {
+        int score = s->load[c] + (s_given_ms[c] && now - s_given_ms[c] < 2000 ? 30 : 0);
+        if (score < best_score || (score == best_score && c == SYS_CORE)) { best = c; best_score = score; }
+    }
+    s_given_ms[best] = now ? now : 1;
+    return best;
+#else
+    return SYS_CORE;
+#endif
+}
+
 static void worker_task(void *arg)
 {
     app_t *a = arg;
@@ -488,9 +512,10 @@ static int api_thread_start(void (*fn)(void *), void *arg, int stack_bytes)
         a->wfn = fn; a->warg = arg; a->worker_done = false;
         stack_bytes = stack_bytes < 4096 ? 4096 : stack_bytes > 32768 ? 32768 : stack_bytes;
         // one above the app's own task, so a busy window does not starve it; internal RAM like the other stack
-        // straight into a->worker: FreeRTOS stores the handle before the task can run, and at a higher
-        // priority on the same core it runs at once, where cur_app() must already know it
-        if (xTaskCreatePinnedToCore(worker_task, a->name, stack_bytes, a, 4, &a->worker, SYS_CORE) == pdPASS) r = 0;
+        // straight into a->worker: FreeRTOS stores the handle before the task can run (at once, if it
+        // gets an idle core or this one), and cur_app() must already know it there. Its core is chosen
+        // on its own, so a program's window and its work can end up on different cores.
+        if (xTaskCreatePinnedToCore(worker_task, a->name, stack_bytes, a, 4, &a->worker, app_core()) == pdPASS) r = 0;
         else a->worker = NULL;
     }
     LEAVE;
@@ -994,19 +1019,27 @@ void os_run_elf_arg(const char *path, const char *arg)
     a->q = xQueueCreate(32, sizeof(bv_event_t));
     a->used = true;
     // big programs (Doom) recurse deeply; the stack must be internal RAM because the drive is flash
-    if (xTaskCreatePinnedToCore(app_task, a->name, len > 100000 ? BOARD_APP_BIG_STACK : 8192, a, 3, &a->task, SYS_CORE) != pdPASS) {
+    if (xTaskCreatePinnedToCore(app_task, a->name, len > 100000 ? BOARD_APP_BIG_STACK : 8192, a, 3, &a->task, app_core()) != pdPASS) {
         app_release(a);
         msgbox(NULL, "Programs", "Not enough memory to start the program.", MB_ERROR, MB_OK);
     }
 }
 
-// For the serial console: how close each running program has come to the end of its stack.
+// For the serial console: where each running program's tasks are, how much CPU time they have had,
+// and how close they have come to the end of their stacks.
 void app_stack_report(void)
 {
-    for (int i = 0; i < MAX_APPS; i++)
-        if (s_apps[i].used && s_apps[i].task)
-            serial_printf("app %s: %u bytes of stack never used\n", s_apps[i].name,
-                          (unsigned)uxTaskGetStackHighWaterMark(s_apps[i].task));
+    for (int i = 0; i < MAX_APPS; i++) {
+        app_t *a = &s_apps[i];
+        if (!a->used || !a->task) continue;
+        for (int k = 0; k < 2; k++) {
+            TaskHandle_t t = k ? a->worker : a->task;
+            if (!t) continue;
+            serial_printf("app %s%s: core %d, %u ms of CPU, %u bytes of stack never used\n", a->name, k ? " worker" : "",
+                          (int)xTaskGetCoreID(t), (unsigned)(sysstats_task_runtime(t) / 1000),
+                          (unsigned)uxTaskGetStackHighWaterMark(t));
+        }
+    }
 }
 
 // Share of the whole processor (both cores) the program's two tasks used since the previous call,
@@ -1119,5 +1152,6 @@ void app_loader_start(void)
     snprintf(detail, sizeof(detail), "%d on the card", s_sd_n);
     boot_sub(BOOT_STAGE_APPS, 1, 2, detail);
     timer_add(1000, true, hung_check, NULL);
+    sysstats_start();       // core loads, for placing programs (app_core)
     boot_sub(BOOT_STAGE_APPS, 2, 2, "watching for hangs");
 }

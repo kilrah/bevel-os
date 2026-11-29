@@ -12,7 +12,8 @@
 #define OS_CHIP BOARD_CHIP
 
 // Which core runs what. The GUI task (window manager, compositor, built-in apps) lives on
-// GUI_CORE; USB, SD card, serial and loaded apps live on the other one.
+// GUI_CORE; USB, SD card and serial live on the other one. Loaded apps do too on the S3; on the P4
+// each of their tasks goes on whichever core was less busy when it started (app_loader.c, app_core).
 #define GUI_CORE 1
 #define SYS_CORE 0
 
