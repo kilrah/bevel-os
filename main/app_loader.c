@@ -458,16 +458,16 @@ static int api_stream_open(int rate, int channels)
 static int api_stream_write(const int16_t *pcm, int frames, int timeout_ms)
 {
     ENTER_R(0);
-    int r = pcm && frames > 0 && audio_stream_owned_by(a) ? audio_stream_write(pcm, frames, timeout_ms < 0 ? 0 : timeout_ms > 2000 ? 2000 : timeout_ms) : 0;
+    int r = pcm && frames > 0 ? audio_stream_write(a, pcm, frames, timeout_ms < 0 ? 0 : timeout_ms > 2000 ? 2000 : timeout_ms) : 0;
     LEAVE;
     return r;
 }
-#define MINE(stmt) do { app_t *a = cur_app(); if (a && audio_stream_owned_by(a)) { stmt; } } while (0)
-static int api_stream_queued(void) { int n = 0; MINE(n = audio_stream_pending_frames()); return n; }
-static void api_stream_pause(int on) { MINE(audio_stream_pause(on)); }
-static void api_stream_flush(void) { MINE(audio_stream_flush()); }
-static void api_stream_level(int volume, int pan) { MINE(audio_stream_level(volume, pan)); }
-static void api_stream_close(void) { MINE(audio_stream_close()); }
+// Each program has its own stream: these act on the caller's, and do nothing if it has none.
+static int api_stream_queued(void) { return audio_stream_pending_frames(cur_app()); }
+static void api_stream_pause(int on) { audio_stream_pause(cur_app(), on); }
+static void api_stream_flush(void) { audio_stream_flush(cur_app()); }
+static void api_stream_level(int volume, int pan) { audio_stream_level(cur_app(), volume, pan); }
+static void api_stream_close(void) { audio_stream_close(cur_app()); }
 
 static void worker_task(void *arg)
 {
@@ -917,30 +917,37 @@ void app_loader_init(void)
 #endif
 }
 
-// A program that asked for one window (single_instance) and is running already gets the file instead.
+// A file opened with a program that asked for one window per file set (single_instance) goes to the
+// copy of it that is running, the one used last if there are several. Starting the program itself,
+// with no file, always starts another copy.
 static bool hand_over(const char *path, const char *arg)
 {
-    for (int i = 0; i < MAX_APPS; i++) {
-        app_t *a = &s_apps[i];
-        if (!a->used || !a->single || strcasecmp(a->path, path)) continue;
-        if (arg && arg[0]) {
-            pend_t *p = malloc(sizeof(pend_t) + strlen(arg) + 1);
-            if (p) {
-                strcpy(p->path, arg);
-                p->next = NULL;
-                portENTER_CRITICAL(&s_mux);
-                pend_t **e = &a->pending;
-                while (*e) e = &(*e)->next;
-                *e = p;
-                portEXIT_CRITICAL(&s_mux);
-                bv_event_t b = {.type = BV_OPEN};
-                push_event(a, &b);
-            }
+    if (!arg || !arg[0]) return false;
+    app_t *to = NULL;
+    for (window_t *w = wm_top(); w && !to; w = w->prev)     // the front-most window is the one used last
+        for (int i = 0; i < MAX_APPS; i++) {
+            app_t *a = &s_apps[i];
+            if (a->used && a->single && a->win == w && !strcasecmp(a->path, path)) { to = a; break; }
         }
-        if (a->win) wm_activate(a->win);
-        return true;
+    for (int i = 0; i < MAX_APPS && !to; i++) {             // still starting up: no window yet
+        app_t *a = &s_apps[i];
+        if (a->used && a->single && !strcasecmp(a->path, path)) to = a;
     }
-    return false;
+    if (!to) return false;
+    pend_t *p = malloc(sizeof(pend_t) + strlen(arg) + 1);
+    if (p) {
+        strcpy(p->path, arg);
+        p->next = NULL;
+        portENTER_CRITICAL(&s_mux);
+        pend_t **e = &to->pending;
+        while (*e) e = &(*e)->next;
+        *e = p;
+        portEXIT_CRITICAL(&s_mux);
+        bv_event_t b = {.type = BV_OPEN};
+        push_event(to, &b);
+    }
+    if (to->win) wm_activate(to->win);
+    return true;
 }
 
 void os_run_elf(const char *path) { os_run_elf_arg(path, NULL); }
@@ -1074,7 +1081,8 @@ void app_launch_sd(int i)
 }
 
 // The desktop's Player icon and sound files open the music player, which is a program on the drive
-// (apps/Player.c) rather than part of the OS. It keeps one window: a second file joins its playlist.
+// (apps/Player.c) rather than part of the OS. A file joins the playlist of the player used last; the
+// icon or menu entry with no file opens another player, and their sound is mixed.
 void app_player(const char *arg)
 {
     os_run_elf_arg(DISK_ROOT "/Apps/Player.elf", arg);

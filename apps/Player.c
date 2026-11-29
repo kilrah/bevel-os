@@ -1967,7 +1967,7 @@ int app_main(const bevel_api_t *api, const char *arg)
     os = api;
     if (os->version < 3) { os->msgbox("Player", "This player needs a newer version of Bevel OS.", BV_MB_OK); return 0; }
     if (os->stream_open(44100, 2)) {
-        os->msgbox("Player", "The sound output cannot be used: this computer has none, or another program is playing.", BV_MB_OK);
+        os->msgbox("Player", "The sound output cannot be used: this computer has none, or four programs are playing already.", BV_MB_OK);
         return 0;
     }
     os->single_instance();

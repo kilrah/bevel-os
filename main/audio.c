@@ -3,8 +3,8 @@
 // is set up over I2C and has a single (mono) DAC. Both are wired as in the esp32_usb_cd_player project.
 //
 // A mixer task runs at 44.1 kHz stereo. It mixes up to eight one-shot voices (system sounds, game
-// effects; any sample rate, resampled by stepping) and one stream (a music player app), applies the
-// master volume and writes to the I2S driver, whose blocking write paces the task.
+// effects; any sample rate, resampled by stepping) and up to four streams (music players, one per
+// program), applies the master volume and writes to the I2S driver, whose blocking write paces the task.
 //
 // On a board with nothing to drive (BOARD_HAS_AUDIO = 0) the calls still exist and answer "no sound
 // here": the callers - the system sounds, the sound player, loaded programs - are the same code.
@@ -34,7 +34,8 @@ int audio_system_sounds = 1;
 #define RATE        44100
 #define BLOCK       256
 #define VOICES      8
-#define RING_FRAMES 131072         // stream buffer, in source frames (power of two): 3 s at 44.1 kHz, 512 KB
+#define STREAMS     4              // one per running program (MAX_APPS in app_loader.c)
+#define RING_FRAMES 131072        // stream buffer, in source frames (power of two): 3 s at 44.1 kHz, 512 KB
 
 static const char *TAG = "audio";
 
@@ -54,15 +55,19 @@ static voice_t s_voice[VOICES];
 static int s_next_id = 1;
 static bool s_ok;
 
-static struct {
+// A stream's ring is allocated when it opens and freed when it closes, except while its owner's other
+// thread is inside audio_stream_write: then the writer frees it on the way out.
+typedef struct {
     int16_t *ring;              // stereo frames
     volatile uint32_t rd, wr;   // frame counters (free running)
     uint32_t frac, step;
     int rate, channels;
     volatile int vl, vr;        // 0..256
     volatile bool open, paused;
+    int writers;                // inside audio_stream_write; under s_lock
     void *owner;
-} s_st;
+} stream_t;
+static stream_t s_st[STREAMS];
 
 static const i2s_std_gpio_config_t s_out_pins[AUDIO_OUT_COUNT] = {
     [AUDIO_OUT_EXTERNAL] = {.mclk = BOARD_I2S_MCLK, .bclk = BOARD_I2S_BCLK, .ws = BOARD_I2S_WS,
@@ -106,20 +111,22 @@ static void mix_block(int32_t *acc)
             v->frac &= 0xFFFF;
         }
     }
-    if (s_st.open && !s_st.paused) {
-        uint32_t rd = s_st.rd, wr = s_st.wr;
-        int vl = s_st.vl, vr = s_st.vr;
+    for (int k = 0; k < STREAMS; k++) {
+        stream_t *st = &s_st[k];
+        if (!st->open || st->paused) continue;
+        uint32_t rd = st->rd, wr = st->wr;
+        int vl = st->vl, vr = st->vr;
         for (int i = 0; i < BLOCK && rd != wr; i++) {
-            const int16_t *f = &s_st.ring[(rd & (RING_FRAMES - 1)) * 2];
+            const int16_t *f = &st->ring[(rd & (RING_FRAMES - 1)) * 2];
             acc[i * 2] += f[0] * vl >> 8;
             acc[i * 2 + 1] += f[1] * vr >> 8;
-            s_st.frac += s_st.step;
-            uint32_t adv = s_st.frac >> 16;
-            s_st.frac &= 0xFFFF;
+            st->frac += st->step;
+            uint32_t adv = st->frac >> 16;
+            st->frac &= 0xFFFF;
             if (adv > wr - rd) adv = wr - rd;
             rd += adv;
         }
-        s_st.rd = rd;
+        st->rd = rd;
     }
 }
 
@@ -303,95 +310,135 @@ void audio_stop_owner(void *owner)
     if (!s_ok) return;
     xSemaphoreTake(s_lock, portMAX_DELAY);
     for (int k = 0; k < VOICES; k++) if (s_voice[k].id && s_voice[k].owner == owner) s_voice[k].id = 0;
-    if (s_st.open && s_st.owner == owner) s_st.open = false;
     xSemaphoreGive(s_lock);
+    if (owner) audio_stream_close(owner);
 }
 
 // ---------------------------------------------------------------- stream
 
-bool audio_stream_open(int rate, int channels, void *owner)
+// Each owner (a loaded program) has at most one stream; every call finds it by the owner.
+static stream_t *find(void *owner)
 {
-    if (!s_ok || rate < 4000 || rate > 96000 || channels < 1 || channels > 2) return false;
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    bool ok = !s_st.open;
-    if (ok) {
-        s_st.rd = s_st.wr = 0;
-        s_st.frac = 0;
-        s_st.step = (uint32_t)(((uint64_t)rate << 16) / RATE);
-        s_st.rate = rate; s_st.channels = channels;
-        s_st.vl = s_st.vr = 256;
-        s_st.paused = false;
-        s_st.owner = owner;
-        s_st.open = true;
-    }
-    xSemaphoreGive(s_lock);
-    return ok;
+    if (!owner) return NULL;
+    for (int k = 0; k < STREAMS; k++) if (s_st[k].open && s_st[k].owner == owner) return &s_st[k];
+    return NULL;
 }
 
-int audio_stream_write(const int16_t *pcm, int frames, int timeout_ms)
+bool audio_stream_open(int rate, int channels, void *owner)
 {
-    if (!s_st.open) return 0;
+    if (!s_ok || !owner || rate < 4000 || rate > 96000 || channels < 1 || channels > 2) return false;
+    // the 512 KB ring is allocated outside the lock, so the mixer never waits on the heap
+    int16_t *ring = heap_caps_malloc(RING_FRAMES * 2 * sizeof(int16_t), MALLOC_CAP_SPIRAM);
+    if (!ring) return false;
+    stream_t *st = NULL;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (!find(owner))
+        for (int k = 0; k < STREAMS && !st; k++) if (!s_st[k].open && !s_st[k].writers) st = &s_st[k];
+    if (st) {
+        st->ring = ring;
+        st->rd = st->wr = 0;
+        st->frac = 0;
+        st->step = (uint32_t)(((uint64_t)rate << 16) / RATE);
+        st->rate = rate; st->channels = channels;
+        st->vl = st->vr = 256;
+        st->paused = false;
+        st->owner = owner;
+        st->open = true;
+    }
+    xSemaphoreGive(s_lock);
+    if (!st) heap_caps_free(ring);
+    return st != NULL;
+}
+
+int audio_stream_write(void *owner, const int16_t *pcm, int frames, int timeout_ms)
+{
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    stream_t *st = find(owner);
+    if (st) st->writers++;
+    xSemaphoreGive(s_lock);
+    if (!st) return 0;
     int done = 0;
     uint32_t t0 = os_uptime_ms();
-    while (done < frames && s_st.open) {
-        uint32_t space = RING_FRAMES - (s_st.wr - s_st.rd);
+    while (done < frames && st->open) {
+        uint32_t space = RING_FRAMES - (st->wr - st->rd);
         if (!space) {
             if ((int)(os_uptime_ms() - t0) >= timeout_ms) break;
             vTaskDelay(pdMS_TO_TICKS(5));
             continue;
         }
-        uint32_t wr = s_st.wr;
+        uint32_t wr = st->wr;
         int n = frames - done < (int)space ? frames - done : (int)space;
         for (int i = 0; i < n; i++, wr++) {
-            int16_t *f = &s_st.ring[(wr & (RING_FRAMES - 1)) * 2];
-            if (s_st.channels == 2) { f[0] = pcm[(done + i) * 2]; f[1] = pcm[(done + i) * 2 + 1]; }
+            int16_t *f = &st->ring[(wr & (RING_FRAMES - 1)) * 2];
+            if (st->channels == 2) { f[0] = pcm[(done + i) * 2]; f[1] = pcm[(done + i) * 2 + 1]; }
             else f[0] = f[1] = pcm[done + i];
         }
-        s_st.wr = wr;
+        st->wr = wr;
         done += n;
     }
+    int16_t *drop = NULL;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (!--st->writers && !st->open) { drop = st->ring; st->ring = NULL; }   // closed while this was writing
+    xSemaphoreGive(s_lock);
+    heap_caps_free(drop);
     return done;
 }
 
-int audio_stream_pending_ms(void)
+int audio_stream_pending_ms(void *owner)
 {
-    if (!s_st.open || !s_st.rate) return 0;
-    return (int)((uint64_t)(s_st.wr - s_st.rd) * 1000 / s_st.rate);
+    stream_t *st = find(owner);
+    if (!st || !st->rate) return 0;
+    return (int)((uint64_t)(st->wr - st->rd) * 1000 / st->rate);
 }
 
-int audio_stream_pending_frames(void)
+int audio_stream_pending_frames(void *owner)
 {
-    if (!s_st.open) return 0;
-    return (int)(s_st.wr - s_st.rd);
+    stream_t *st = find(owner);
+    return st ? (int)(st->wr - st->rd) : 0;
 }
 
-void audio_stream_pause(bool on) { s_st.paused = on; }
+void audio_stream_pause(void *owner, bool on)
+{
+    stream_t *st = find(owner);
+    if (st) st->paused = on;
+}
 
 // Under the lock, so the mixer is not half-way through the ring when it empties.
-void audio_stream_flush(void)
+void audio_stream_flush(void *owner)
 {
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    s_st.rd = s_st.wr;
-    s_st.frac = 0;
+    stream_t *st = find(owner);
+    if (st) { st->rd = st->wr; st->frac = 0; }
     xSemaphoreGive(s_lock);
 }
 
-void audio_stream_level(int vol, int pan)
+void audio_stream_level(void *owner, int vol, int pan)
 {
+    stream_t *st = find(owner);
+    if (!st) return;
     vol = vol < 0 ? 0 : vol >= 255 ? 256 : vol;     // 255 is full level, no loss
     pan = pan < 0 ? 0 : pan > 255 ? 255 : pan;
     int l = pan <= 128 ? 256 : (255 - pan) * 2, r = pan >= 128 ? 256 : pan * 2;
-    s_st.vl = vol * l >> 8;
-    s_st.vr = vol * r >> 8;
+    st->vl = vol * l >> 8;
+    st->vr = vol * r >> 8;
 }
 
-bool audio_stream_owned_by(void *owner) { return s_st.open && s_st.owner == owner; }
+bool audio_stream_owned_by(void *owner) { return find(owner) != NULL; }
 
-void audio_stream_close(void)
+// The ring goes back to the heap now, or, if the owner's other thread is still in audio_stream_write,
+// when that call returns.
+void audio_stream_close(void *owner)
 {
+    int16_t *drop = NULL;
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    s_st.open = false;
+    stream_t *st = find(owner);
+    if (st) {
+        st->open = false;
+        st->owner = NULL;
+        if (!st->writers) { drop = st->ring; st->ring = NULL; }
+    }
     xSemaphoreGive(s_lock);
+    heap_caps_free(drop);
 }
 
 // ---------------------------------------------------------------- system sounds
@@ -498,8 +545,7 @@ void audio_start(void)
     gpio_set_level(BOARD_PIN_PA_EN, 0);
 
     s_lock = xSemaphoreCreateMutex();
-    s_st.ring = heap_caps_malloc(RING_FRAMES * 2 * sizeof(int16_t), MALLOC_CAP_SPIRAM);
-    if (!s_lock || !s_st.ring) return;
+    if (!s_lock) return;
 
     i2s_chan_config_t ch = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_AUTO, I2S_ROLE_MASTER);
     ch.dma_desc_num = 6;
@@ -533,14 +579,14 @@ void audio_stop(int id) { }
 void audio_stop_owner(void *owner) { }
 
 bool audio_stream_open(int rate, int channels, void *owner) { return false; }
-int audio_stream_write(const int16_t *pcm, int frames, int timeout_ms) { return 0; }
-int audio_stream_pending_ms(void) { return 0; }
-int audio_stream_pending_frames(void) { return 0; }
-void audio_stream_pause(bool on) { }
-void audio_stream_flush(void) { }
-void audio_stream_level(int vol, int pan) { }
+int audio_stream_write(void *owner, const int16_t *pcm, int frames, int timeout_ms) { return 0; }
+int audio_stream_pending_ms(void *owner) { return 0; }
+int audio_stream_pending_frames(void *owner) { return 0; }
+void audio_stream_pause(void *owner, bool on) { }
+void audio_stream_flush(void *owner) { }
+void audio_stream_level(void *owner, int vol, int pan) { }
 bool audio_stream_owned_by(void *owner) { return false; }
-void audio_stream_close(void) { }
+void audio_stream_close(void *owner) { }
 
 void audio_chime(int which) { }
 

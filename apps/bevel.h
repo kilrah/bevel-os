@@ -95,11 +95,11 @@ typedef struct bevel_api {
     void (*flush16)(void);
 
     // ---- API version 3 ----
-    // A music stream, one in the whole system: 16-bit samples (interleaved if stereo) at any usual
-    // rate, queued for about 3 s. stream_write takes what fits, waiting up to timeout_ms for room, and
+    // A music stream, one per program, mixed with the others' (four at a time in the whole system):
+    // 16-bit samples (interleaved if stereo) at any usual rate, queued for about 3 s. stream_write takes what fits, waiting up to timeout_ms for room, and
     // returns the frames it took; stream_queued is what was written and not heard yet. The level
     // (volume 0..255, pan 0..255) applies to what is queued too. All of these fail on a board with no
-    // sound output (stream_open returns -1).
+    // sound output, or when four programs have a stream open already (stream_open returns -1).
     int  (*stream_open)(int rate, int channels);                            // 0 on success
     int  (*stream_write)(const int16_t *pcm, int frames, int timeout_ms);
     int  (*stream_queued)(void);
@@ -117,7 +117,8 @@ typedef struct bevel_api {
     int  (*file_dialog)(int save, const char *title, char *path, int size);  // 1 if a file was chosen
     int  (*dir_list)(const char *dir, char *buf, int size);                  // count, or -1
     // One window for every file: after single_instance(), opening another file with this program
-    // hands it to the running one (a BV_OPEN event) instead of starting a second copy.
+    // hands it to the running copy used last (a BV_OPEN event) instead of starting another one.
+    // Starting the program with no file still starts a new copy.
     void (*single_instance)(void);
     int  (*open_next)(char *path, int size);                                 // 1 and a path, or 0
     // Audio CDs in a USB CD/DVD drive

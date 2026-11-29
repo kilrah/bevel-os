@@ -29,17 +29,19 @@ bool audio_playing(int voice);
 void audio_stop(int voice);
 void audio_stop_owner(void *owner);
 
-// One stream for long material (a music player): 16-bit samples, written in pieces. It holds about
-// 3 s at 44.1 kHz, so a CD drive spinning up or a slow USB stick does not interrupt the sound; what is
+// Streams for long material (music players): up to four, one per owner (a loaded program), all mixed
+// together. 16-bit samples, written in pieces. Each holds about 3 s at 44.1 kHz (a 512 KB ring in PSRAM
+// while it is open), so a CD drive spinning up or a slow USB stick does not interrupt the sound; what is
 // queued is played at the stream's own level, so a volume change is heard at once and not 3 s later.
-bool audio_stream_open(int rate, int channels, void *owner);
-int  audio_stream_write(const int16_t *pcm, int frames, int timeout_ms);   // frames accepted
-int  audio_stream_pending_ms(void);                                       // not yet played
-int  audio_stream_pending_frames(void);                                   // the same, in the stream's frames
-void audio_stream_pause(bool on);
-void audio_stream_flush(void);                                            // drop what is queued (a seek)
-void audio_stream_level(int vol, int pan);                                // 0..255, pan 0 (left)..255 (right)
+// Every call after open names the owner, whose stream it acts on; with no stream it does nothing.
+bool audio_stream_open(int rate, int channels, void *owner);               // false: none free, no memory, no sound
+int  audio_stream_write(void *owner, const int16_t *pcm, int frames, int timeout_ms);  // frames accepted
+int  audio_stream_pending_ms(void *owner);                                 // not yet played
+int  audio_stream_pending_frames(void *owner);                             // the same, in the stream's frames
+void audio_stream_pause(void *owner, bool on);
+void audio_stream_flush(void *owner);                                      // drop what is queued (a seek)
+void audio_stream_level(void *owner, int vol, int pan);                    // 0..255, pan 0 (left)..255 (right)
 bool audio_stream_owned_by(void *owner);
-void audio_stream_close(void);
+void audio_stream_close(void *owner);
 
 void audio_chime(int which);    // system sounds; silent when they are switched off
