@@ -64,12 +64,31 @@ static void floppy_refresh_info(void)
     strlcpy(s_flabel, info.label, sizeof(s_flabel));
 }
 
+// The Tasks window reads the cache figures from the GUI task (media_floppy_cache) while this task may be
+// unmounting: s_ffs changes and is freed only under this lock.
+static SemaphoreHandle_t s_ffs_lock;
+static media_cache_t s_fcache_last;
+
+void media_floppy_cache(media_cache_t *c)
+{
+    memset(c, 0, sizeof(*c));
+    if (!s_ffs_lock || xSemaphoreTake(s_ffs_lock, 0) != pdTRUE) { *c = s_fcache_last; return; }  // busy: what it was
+    floppy_fs_cache_info_t ci;
+    if (s_ffs && floppy_fs_get_cache_info(s_ffs, &ci) == ESP_OK)
+        *c = (media_cache_t){ci.bytes, ci.cylinders, ci.held, ci.dirty, ci.in_psram};
+    s_fcache_last = *c;
+    xSemaphoreGive(s_ffs_lock);
+}
+
 static void floppy_unmount(mstate_t next, const char *status)
 {
     if (s_ffs) {
         s_fstate = next;        // first, so the folder is hidden before it goes
+        xSemaphoreTake(s_ffs_lock, portMAX_DELAY);
         floppy_fs_unmount(s_ffs);
         s_ffs = NULL;
+        s_fcache_last = (media_cache_t){0};
+        xSemaphoreGive(s_ffs_lock);
         ESP_LOGI(TAG, "floppy unmounted");
         ev_call(changed, NULL);
     }
@@ -84,9 +103,13 @@ static void floppy_mount(void)
     cfg.max_files = 6;
     cfg.cache_cylinders = FLOPPY_CACHE_CYLINDERS;
     s_fstatus = "reading the disk";
-    esp_err_t err = floppy_fs_mount(s_fd, &cfg, &s_ffs);
+    floppy_fs_handle_t fs = NULL;
+    esp_err_t err = floppy_fs_mount(s_fd, &cfg, &fs);
     s_fchanges = floppy_host_get_media_change_count(s_fd);
     if (err == ESP_OK) {
+        xSemaphoreTake(s_ffs_lock, portMAX_DELAY);
+        s_ffs = fs;
+        xSemaphoreGive(s_ffs_lock);
         // The first free-space count reads the whole FAT: here, not in a repaint of the GUI task.
         floppy_refresh_info();
         s_fstate = M_MOUNTED;
@@ -133,6 +156,7 @@ static void floppy_poll(void)
 void media_floppy_attach(uint8_t addr)
 {
     if (s_fd) { ESP_LOGW(TAG, "one floppy drive at a time: this one is ignored"); return; }
+    if (!s_ffs_lock) s_ffs_lock = xSemaphoreCreateMutex();
     esp_err_t err = floppy_host_install_device(addr, &s_fd);
     if (err != ESP_OK) {
         s_fd = NULL;

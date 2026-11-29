@@ -12,7 +12,7 @@ dependencies:
   # USB floppy drives and CD/DVD drives (usb_media.c), pinned to their release tags
   kilrah/esp_usb_host_floppy:
     git: https://github.com/kilrah/esp_usb_host_floppy.git
-    version: v0.1.1
+    version: v0.1.2
   kilrah/esp_usb_host_atapi:
     git: https://github.com/kilrah/esp_usb_host_atapi.git
     version: v0.2.1

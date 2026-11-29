@@ -14,6 +14,11 @@ esp_err_t media_cd_attach(uint8_t addr);
 void media_cd_gone(atapi_host_device_handle_t dev);
 
 bool media_drives_present(void);    // a floppy or optical drive is installed: media_poll() has work
+
+// The floppy's cylinder cache, for the Tasks window (GUI task; never waits for the drive). All 0 when
+// no disk is mounted: the cache exists from a disk's mount to its unmount.
+typedef struct { uint32_t bytes; int cylinders, held, dirty; bool in_psram; } media_cache_t;
+void media_floppy_cache(media_cache_t *c);
 void media_poll(void);              // look for a disk going in or coming out
 bool media_eject(const char *root); // FLOPPY_ROOT or CD_ROOT
 bool media_evict(void);             // give a drive's host channels back for input; false if none held

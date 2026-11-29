@@ -13,6 +13,7 @@
 #include "esp_flash.h"
 #include "net.h"
 #include "sysstats.h"
+#include "usb_media.h"
 
 // ================================================================ System information
 
@@ -118,7 +119,7 @@ static void tl_refresh(void *arg)
 
 // The Performance panel: a minute of load for each core, memory, the caches.
 #define PERF_W 380
-#define PERF_H 172
+#define PERF_H 190
 
 static void perf_graph(gfx_t *g, int x, int y, int w, int h, const uint8_t *hist, int samples)
 {
@@ -132,14 +133,21 @@ static void perf_graph(gfx_t *g, int x, int y, int w, int h, const uint8_t *hist
     ui_draw_sunken(g, x - 2, y - 2, w + 4, h + 4);
 }
 
-// Used part of a sunken bar, and "312 of 500 KB used" after it.
-static void perf_mem(gfx_t *g, int y, const char *label, uint32_t total, uint32_t free_b, uint32_t block, uint32_t min_b, bool mb)
+// Used part of a sunken bar, and "312 of 500 KB used" after it. cached: how much of the used part
+// is disk cache, shown in teal at its end.
+static void perf_mem(gfx_t *g, int y, const char *label, uint32_t total, uint32_t free_b, uint32_t block, uint32_t min_b,
+                     uint32_t cached, bool mb)
 {
     char t[80];
     gfx_text(g, 0, y, label, -1, FONT_UI, C_TEXT);
     int bx = 96, bw = 120, used = total > free_b ? total - free_b : 0;
     gfx_fill(g, bx, y + 1, bw, 11, C_WHITE);
-    if (total) gfx_fill(g, bx, y + 1, (int)((uint64_t)used * bw / total), 11, C_NAVY);
+    if (total) {
+        int uw = (int)((uint64_t)used * bw / total), cw = (int)((uint64_t)(cached < (uint32_t)used ? cached : used) * bw / total);
+        if (cached && !cw) cw = 1;
+        gfx_fill(g, bx, y + 1, uw - cw, 11, C_NAVY);
+        gfx_fill(g, bx + uw - cw, y + 1, cw, 11, C_TEAL);
+    }
     ui_draw_sunken(g, bx - 2, y - 1, bw + 4, 15);
     if (mb) snprintf(t, sizeof(t), "%u.%u of %u.%u MB used", (unsigned)(used >> 20), (unsigned)((used >> 10) * 10 >> 10) % 10,
                      (unsigned)(total >> 20), (unsigned)((total >> 10) * 10 >> 10) % 10);
@@ -168,10 +176,25 @@ static void perf_paint(widget_t *w, gfx_t *g)
         gfx_text(g, 0, y + 18, t, -1, FONT_UI, C_NAVY);
         perf_graph(g, 54, y, PERF_W - 56, 32, s->hist[c], s->samples);
     }
+    media_cache_t fc;
+    media_floppy_cache(&fc);
     int y = 82;
-    perf_mem(g, y, "Internal RAM", s->int_total, s->int_free, s->int_block, s->int_min, false);
-    perf_mem(g, y + 36, "PSRAM", s->ext_total, s->ext_free, s->ext_block, s->ext_min, true);
+    perf_mem(g, y, "Internal RAM", s->int_total, s->int_free, s->int_block, s->int_min, fc.in_psram ? 0 : fc.bytes, false);
+    perf_mem(g, y + 36, "PSRAM", s->ext_total, s->ext_free, s->ext_block, s->ext_min, fc.in_psram ? fc.bytes : 0, true);
     y += 72;
+    // the floppy's cylinder cache: reserved whole while a disk is mounted
+    gfx_text(g, 0, y, "Disk cache", -1, FONT_UI, C_TEXT);
+    if (fc.bytes) {
+        // where it is shows as teal in the RAM or PSRAM bar
+        int n = snprintf(t, sizeof(t), "Floppy %u KB, holds %d of %d cylinders", (unsigned)(fc.bytes >> 10),
+                         fc.held, fc.cylinders);
+        if (fc.dirty) snprintf(t + n, sizeof(t) - n, ", %d to write", fc.dirty);
+    } else {
+        strcpy(t, "none");
+    }
+    gfx_fill(g, 86, y + 3, 7, 7, C_TEAL);
+    gfx_text(g, 96, y, t, -1, FONT_UI, C_NAVY);
+    y += 18;
     gfx_text(g, 0, y, "Cache hits", -1, FONT_UI, C_TEXT);
 #if CONFIG_IDF_TARGET_ESP32P4
     if (s->have_cache) {
@@ -231,7 +254,7 @@ void app_tasks(const char *arg)
 {
     if (s_tl) { wm_activate(s_tl); return; }
     sysstats_start();
-    window_t *w = wm_create("Tasks", 420, 400, WIN_DIALOG);
+    window_t *w = wm_create("Tasks", 420, 418, WIN_DIALOG);
     w->icon = &icon16_tasks;
     ui_label(w, 10, 8, 400, 14, "&Running tasks:");
     s_tl_list = ui_listview(w, 10, 26, 400, 124, tl_get);

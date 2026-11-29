@@ -403,7 +403,7 @@ dependencies:
     - esp32s31
     version: 5081adf2edede55abff60ceae39c65ea645c1d74
   kilrah/esp_usb_host_floppy:
-    component_hash: 646a2d1b7050a712715a2eeed01be7f212caefbc585ddccd9022c887608fc822
+    component_hash: b8a07840dd114e4efebfe4f71b29052d750f42b9d13559df01ec6c2608280084
     dependencies:
     - name: idf
       version: '>=6.0'
@@ -419,7 +419,7 @@ dependencies:
     - esp32s3
     - esp32p4
     - esp32s31
-    version: 3033156a7fefa6f01dc071199f0630faef70ead1
+    version: 5257a071839ce79a11a8e301f4803aaf8d465334
 direct_dependencies:
 - espressif/elf_loader
 - espressif/esp_codec_dev
@@ -435,6 +435,6 @@ direct_dependencies:
 - idf
 - kilrah/esp_usb_host_atapi
 - kilrah/esp_usb_host_floppy
-manifest_hash: 1efb95c566f9c34032235f3e7d63c48bfac690fe8fb7b8f3b37a8f1b79e83528
+manifest_hash: c745c02f8f14b67eafa4e6537e49f89c0fbbeeef597fe5db1432e5831760fcad
 target: esp32p4
 version: 3.0.0
