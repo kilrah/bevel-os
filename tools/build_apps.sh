@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build every apps/<Name>.c into disk/Apps/<target>/<Name>.elf (a position-independent ELF for the
-# loader). An app needs nothing but apps/bevel.h. Run from a shell where ESP-IDF is active, so the
-# toolchain is on the PATH; the target only picks the compiler, not the SDK.
+# loader). An app needs nothing but apps/bevel.h (Player.c also third_party/minimp3). Run from a
+# shell where ESP-IDF is active, so the toolchain is on the PATH; the target only picks the compiler.
 #   tools/build_apps.sh            -> esp32p4 (RISC-V, the JC1060P470-V2 board)
 #   tools/build_apps.sh esp32s3    -> the ESP32-S3 VGA devkit (Xtensa)
 TARGET=${1:-esp32p4}
@@ -13,6 +13,7 @@ case "$TARGET" in
     ARCH="-march=rv32imafc_zicsr_zifencei -mabi=ilp32f"
     EXTRA="--remove-section=.riscv.attributes"
     DEFINES="-DBV_ARCH_RISCV=1"
+    LIBS=""      # no libgcc: the RISC-V one is not position-independent; the OS exports those routines
     ;;
   esp32s3)
     CC=xtensa-esp32s3-elf-gcc
@@ -20,6 +21,7 @@ case "$TARGET" in
     ARCH="-mlongcalls"
     EXTRA="--remove-section=.xt.lit --remove-section=.xt.prop --remove-section=.xtensa.info"
     DEFINES="-DBV_ARCH_RISCV=0"
+    LIBS="-lgcc"
     ;;
   *) echo "target must be esp32p4 or esp32s3"; exit 1 ;;
 esac
@@ -28,10 +30,17 @@ mkdir -p "$OUT"
 for src in apps/*.c; do
   name=$(basename "$src" .c)
   [ "$name" = "crt" ] && continue
+  # the S3 board has no sound output (and its libgcc's 64-bit division cannot go into a shared ELF)
+  if [ "$name" = "Player" ] && [ "$TARGET" = "esp32s3" ]; then echo "Player.elf     skipped: no sound on this board"; continue; fi
   out="$OUT/$name.elf"
-  $CC $ARCH -Os -Wall -fPIC -shared -nostartfiles -nostdlib -e bevel_entry $DEFINES \
+  # the music player decodes MP3 (third_party/minimp3), which wants speed more than size
+  case "$name" in
+    Player) FLAGS="-O2 -Ithird_party/minimp3 -Wno-format-truncation" ;;
+    *) FLAGS="" ;;
+  esac
+  $CC $ARCH -Os $FLAGS -Wall -fPIC -shared -nostartfiles -nostdlib -e bevel_entry $DEFINES \
       -fdata-sections -ffunction-sections -Wl,--gc-sections -fvisibility=hidden \
-      -Wl,--strip-all -Wl,--strip-debug -Iapps apps/crt.c "$src" -lgcc -o "$out" || exit 1
+      -Wl,--strip-all -Wl,--strip-debug -Iapps apps/crt.c "$src" $LIBS -o "$out" || exit 1
   $STRIP --strip-unneeded --remove-section=.comment --remove-section=.dynamic $EXTRA "$out"
   printf "%-14s %6d bytes\n" "$name.elf" "$(wc -c < "$out")"
 done

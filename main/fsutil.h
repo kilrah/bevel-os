@@ -23,3 +23,4 @@ const char *fs_type_name(const fs_entry_t *e);
 const bitmap_t *fs_type_icon(const fs_entry_t *e);
 void os_open_file(window_t *owner, const char *path); // open with the right app
 void os_run_elf(const char *path);
+void os_run_elf_arg(const char *path, const char *arg);   // arg: a file for it to open, or NULL

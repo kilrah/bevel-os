@@ -15,6 +15,8 @@
 #include <stdlib.h>
 #include "esp_log.h"
 #include "esp_heap_caps.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "usb/floppy_fs.h"
 #include "usb/atapi_fs.h"
 #include "usb_media.h"
@@ -180,6 +182,12 @@ void os_floppy_summary(char *buf, int n)
 // ---------------------------------------------------------------- CD / DVD
 
 static atapi_host_device_handle_t s_cd;
+static SemaphoreHandle_t s_cd_lock;         // s_cd stays valid while it is held (programs use the drive)
+static volatile uint32_t s_cgen;            // + 1 for every disc that goes in
+static atapi_toc_t *s_ctoc;                 // the TOC of disc s_ctoc_gen, read for a program
+static uint32_t s_ctoc_gen;
+static atapi_cd_text_t *s_ctext;            // its CD-TEXT, or NULL; s_ctext_gen says which disc was asked
+static uint32_t s_ctext_gen, s_cspeed_gen;
 static atapi_fs_handle_t s_cfs;
 static volatile mstate_t s_cstate;
 static volatile uint64_t s_ctotal;
@@ -226,6 +234,7 @@ static void cd_size(void)
 
 static void cd_mount(void)
 {
+    s_cgen++;               // a disc is in: a new one as far as programs are concerned
     s_cstatus = "reading the disc";
     esp_err_t err = atapi_fs_mount(s_cd, NULL, &s_cfs);
     if (err == ESP_OK) {
@@ -269,6 +278,7 @@ static void cd_poll(void)
 esp_err_t media_cd_attach(uint8_t addr)
 {
     if (s_cd) return ESP_ERR_INVALID_STATE;
+    if (!s_cd_lock && !(s_cd_lock = xSemaphoreCreateMutex())) return ESP_ERR_NO_MEM;
     esp_err_t err = atapi_host_install_device(addr, &s_cd);
     if (err != ESP_OK) { s_cd = NULL; return err; }
     atapi_host_device_info_t info;
@@ -284,8 +294,11 @@ void media_cd_gone(atapi_host_device_handle_t dev)
 {
     if (!s_cd || dev != s_cd) return;
     cd_unmount(M_EMPTY, "no drive");
+    xSemaphoreTake(s_cd_lock, portMAX_DELAY);       // a program's read finishes first
     atapi_host_uninstall_device(s_cd);
     s_cd = NULL;
+    s_cgen++;
+    xSemaphoreGive(s_cd_lock);
     ESP_LOGI(TAG, "optical drive gone");
 }
 
@@ -328,11 +341,17 @@ bool media_eject(const char *root)
         return true;
     }
     if (!strcmp(root, CD_ROOT)) {
-        if (!s_cd) return false;
-        cd_unmount(M_EJECTED, "tray open");
-        esp_err_t err = atapi_host_eject(s_cd);
-        if (err != ESP_OK) ESP_LOGW(TAG, "tray did not open: %s", esp_err_to_name(err));
-        return true;
+        if (!s_cd_lock) return false;
+        xSemaphoreTake(s_cd_lock, portMAX_DELAY);
+        bool have = s_cd != NULL;
+        if (have) {
+            cd_unmount(M_EJECTED, "tray open");
+            s_cgen++;       // what a player had of this disc is gone with it
+            esp_err_t err = atapi_host_eject(s_cd);
+            if (err != ESP_OK) ESP_LOGW(TAG, "tray did not open: %s", esp_err_to_name(err));
+        }
+        xSemaphoreGive(s_cd_lock);
+        return have;
     }
     return false;
 }
@@ -347,9 +366,119 @@ bool media_evict(void)
     }
     if (s_cd) {
         cd_unmount(M_EMPTY, "not mounted, USB channels in use");
+        xSemaphoreTake(s_cd_lock, portMAX_DELAY);
         atapi_host_uninstall_device(s_cd);
         s_cd = NULL;
+        s_cgen++;
+        xSemaphoreGive(s_cd_lock);
         return true;
     }
     return false;
+}
+
+// ---------------------------------------------------------------- audio CDs for programs
+
+// A disc is in and readable: mounted (a data or Enhanced CD) or not mountable (an audio CD).
+static bool cd_disc_in(void) { return s_cd && (s_cstate == M_MOUNTED || s_cstate == M_UNUSABLE); }
+
+// The TOC of the disc in now (lock held).
+static bool cd_toc_now(void)
+{
+    if (s_ctoc && s_ctoc_gen == s_cgen) return true;
+    if (!s_ctoc && !(s_ctoc = heap_caps_malloc(sizeof(*s_ctoc), MALLOC_CAP_SPIRAM))) return false;
+    uint32_t gen = s_cgen;
+    if (atapi_host_read_toc(s_cd, s_ctoc) != ESP_OK) { s_ctoc_gen = 0; return false; }
+    s_ctoc_gen = gen;
+    return true;
+}
+
+int media_cd_disc(uint32_t *gen, int *tracks, media_cd_track_t *out, int max)
+{
+    *tracks = 0;
+    *gen = 0;
+    if (!s_cd_lock) return MEDIA_CD_NO_DRIVE;
+    xSemaphoreTake(s_cd_lock, portMAX_DELAY);
+    int state = !s_cd ? MEDIA_CD_NO_DRIVE : !cd_disc_in() ? MEDIA_CD_EMPTY : MEDIA_CD_READY;
+    if (state == MEDIA_CD_READY && !cd_toc_now()) state = MEDIA_CD_EMPTY;
+    if (state == MEDIA_CD_READY) {
+        *gen = s_ctoc_gen;
+        for (int i = 0; i < s_ctoc->num_tracks && i < max; i++) {
+            const atapi_toc_entry_t *t = &s_ctoc->tracks[i];
+            out[i] = (media_cd_track_t){t->number, !atapi_toc_entry_is_data(t), atapi_toc_entry_has_preemphasis(t),
+                                        t->lba, atapi_toc_track_length(s_ctoc, i)};
+            (*tracks)++;
+        }
+    }
+    xSemaphoreGive(s_cd_lock);
+    return state;
+}
+
+// 4x: plenty for one stream, and much quieter than a drive at full speed. Drives differ in which of the two
+// commands they honour, so both are sent; some forget it after spinning down, so it is sent again then.
+static void cd_audio_speed(void)
+{
+    uint16_t kbps = 4 * ATAPI_SPEED_1X_KBPS;
+    atapi_host_set_speed(s_cd, kbps);
+    if (s_ctoc && s_ctoc->leadout_lba) atapi_host_set_streaming(s_cd, s_ctoc->leadout_lba - 1, kbps);
+}
+
+int media_cd_read_audio(uint32_t gen, uint32_t lba, int count, void *buf)
+{
+    if (!s_cd_lock || count <= 0) return MEDIA_CD_ERROR;
+    xSemaphoreTake(s_cd_lock, portMAX_DELAY);
+    int res = MEDIA_CD_ERROR;
+    if (!cd_disc_in() || gen != s_cgen) { res = MEDIA_CD_CHANGED; goto out; }
+    if (s_cspeed_gen != gen) { cd_toc_now(); cd_audio_speed(); s_cspeed_gen = gen; }
+    for (int attempt = 0; attempt < 3; attempt++) {
+        esp_err_t err = atapi_host_read_cd_audio(s_cd, lba, count, buf);
+        if (err == ESP_OK) { res = MEDIA_CD_OK; break; }
+        atapi_sense_t sense = {0};
+        if (err == ESP_ERR_ATAPI_CHECK_CONDITION) atapi_host_get_last_sense(s_cd, &sense);
+        if (err == ESP_ERR_ATAPI_NO_MEDIUM || sense.key == ATAPI_SENSE_UNIT_ATTENTION) {
+            // out, or swapped between two reads: the poll mounts whatever is in now
+            ESP_LOGI(TAG, "audio read: disc %s", sense.key == ATAPI_SENSE_UNIT_ATTENTION ? "changed" : "gone");
+            if (s_cstate == M_UNUSABLE) {   // nothing mounted to take down: let the poll look again
+                s_cstate = M_EMPTY;
+                s_cstatus = "no disc";
+            }
+            s_cgen++;
+            res = MEDIA_CD_CHANGED;
+            break;
+        }
+        if (sense.key == ATAPI_SENSE_NOT_READY && sense.asc == 0x04) {
+            // the drive's own standby timer stopped the motor while the player was paused
+            ESP_LOGI(TAG, "audio read: drive asleep, starting it");
+            atapi_host_start_stop(s_cd, true, false);
+            cd_audio_speed();
+            continue;
+        }
+        ESP_LOGW(TAG, "audio read at %u+%d failed: %s %s", (unsigned)lba, count, esp_err_to_name(err),
+                 err == ESP_ERR_ATAPI_CHECK_CONDITION ? atapi_sense_to_str(&sense) : "");
+    }
+out:
+    xSemaphoreGive(s_cd_lock);
+    return res;
+}
+
+int media_cd_text(uint32_t gen, int track, int field, char *buf, int n)
+{
+    if (n > 0) buf[0] = 0;
+    if (!s_cd_lock || n <= 0 || track < 0 || track > ATAPI_MAX_TRACKS || field < 0 || field >= ATAPI_CDTEXT_FIELD_COUNT) return 0;
+    xSemaphoreTake(s_cd_lock, portMAX_DELAY);
+    if (cd_disc_in() && gen == s_cgen && s_ctext_gen != gen) {
+        // asked once per disc: most discs have none, and asking takes a moment
+        if (s_ctext) { atapi_cd_text_free(s_ctext); free(s_ctext); s_ctext = NULL; }
+        atapi_cd_text_t *t = heap_caps_calloc(1, sizeof(*t), MALLOC_CAP_SPIRAM);
+        if (t && atapi_host_read_cd_text(s_cd, t) == ESP_OK) s_ctext = t;
+        else free(t);
+        s_ctext_gen = gen;
+        ESP_LOGI(TAG, "CD-TEXT: %s", s_ctext ? "yes" : "none");
+    }
+    int len = 0;
+    if (gen == s_ctext_gen && s_ctext && s_ctext->text[field][track]) {
+        strlcpy(buf, s_ctext->text[field][track], n);
+        len = strlen(buf);
+    }
+    xSemaphoreGive(s_cd_lock);
+    return len;
 }

@@ -9,19 +9,35 @@
 #pragma once
 #include <stdint.h>
 
-#define BEVEL_API_VERSION 2
+#define BEVEL_API_VERSION 3
 #define BV_RGB(r, g, b) ((uint8_t)((((b) & 3) << 4) | (((g) & 3) << 2) | ((r) & 3)))  // each 0..3
 
-enum { BV_NONE = 0, BV_KEY_DOWN, BV_KEY_UP, BV_MOUSE_DOWN, BV_MOUSE_UP, BV_MOUSE_MOVE, BV_CLOSE };
+// BV_MOUSE_DOWN: repeat is the click count (2 = double click). BV_WHEEL (version 3): BV_WHEEL_STEPS(ev)
+// notches, positive = up (away from the user). BV_OPEN (version 3): files were handed over, see open_next.
+enum { BV_NONE = 0, BV_KEY_DOWN, BV_KEY_UP, BV_MOUSE_DOWN, BV_MOUSE_UP, BV_MOUSE_MOVE, BV_CLOSE, BV_OPEN, BV_WHEEL };
+#define BV_WHEEL_STEPS(ev) ((int8_t)(ev)->key)
 enum { BV_FONT_UI = 0, BV_FONT_BOLD = 1, BV_FONT_MONO = 2 };
 enum { BV_MOD_CTRL = 1, BV_MOD_SHIFT = 2, BV_MOD_ALT = 4 };
 // key codes are USB HID usages
 enum { BV_K_A = 0x04, BV_K_D = 0x07, BV_K_N = 0x11, BV_K_P = 0x13, BV_K_R = 0x15, BV_K_S = 0x16, BV_K_W = 0x1A,
-       BV_K_ENTER = 0x28, BV_K_ESC = 0x29, BV_K_SPACE = 0x2C,
-       BV_K_RIGHT = 0x4F, BV_K_LEFT = 0x50, BV_K_DOWN = 0x51, BV_K_UP = 0x52 };
+       BV_K_B = 0x05, BV_K_C = 0x06, BV_K_L = 0x0F, BV_K_V = 0x19, BV_K_X = 0x1B, BV_K_Z = 0x1D,
+       BV_K_ENTER = 0x28, BV_K_ESC = 0x29, BV_K_BACKSPACE = 0x2A, BV_K_TAB = 0x2B, BV_K_SPACE = 0x2C,
+       BV_K_MINUS = 0x2D, BV_K_EQUAL = 0x2E, BV_K_HOME = 0x4A, BV_K_PGUP = 0x4B, BV_K_DELETE = 0x4C, BV_K_END = 0x4D,
+       BV_K_PGDN = 0x4E, BV_K_RIGHT = 0x4F, BV_K_LEFT = 0x50, BV_K_DOWN = 0x51, BV_K_UP = 0x52,
+       BV_K_KP_MINUS = 0x56, BV_K_KP_PLUS = 0x57 };
 enum { BV_SND_U8_MONO = 0, BV_SND_S16_MONO = 1, BV_SND_S16_STEREO = 2 };
 #define BV_RGB565(r, g, b) ((uint16_t)((((r) & 0xF8) << 8) | (((g) & 0xFC) << 3) | ((b) >> 3)))   // each 0..255
 enum { BV_MB_OK = 1, BV_MB_YESNO = 3, BV_ID_OK = 1, BV_ID_YES = 3, BV_ID_NO = 4 };
+
+// Audio CDs (version 3). A track is 75 sectors a second of 2352 bytes: 588 frames of 16-bit stereo at
+// 44.1 kHz. A disc's id changes when a disc goes in, comes out or the drive goes; reads with an old id
+// fail with BV_CD_CHANGED.
+enum { BV_CD_NO_DRIVE = 0, BV_CD_EMPTY = 1, BV_CD_READY = 2 };
+enum { BV_CD_ERROR = -1, BV_CD_CHANGED = -2 };
+enum { BV_CD_TITLE = 0, BV_CD_PERFORMER = 1 };
+#define BV_CD_SECTOR 2352
+typedef struct { uint8_t number, audio, preemphasis, pad; uint32_t lba, sectors; } bv_cd_track_t;
+typedef struct { uint32_t id; int tracks; bv_cd_track_t track[99]; } bv_cd_disc_t;
 
 typedef struct {
     uint8_t type;       // BV_*
@@ -77,6 +93,38 @@ typedef struct bevel_api {
     // calls above no longer show). Write pixels, then call flush16.
     uint16_t *(*canvas16)(int *w, int *h);
     void (*flush16)(void);
+
+    // ---- API version 3 ----
+    // A music stream, one in the whole system: 16-bit samples (interleaved if stereo) at any usual
+    // rate, queued for about 3 s. stream_write takes what fits, waiting up to timeout_ms for room, and
+    // returns the frames it took; stream_queued is what was written and not heard yet. The level
+    // (volume 0..255, pan 0..255) applies to what is queued too. All of these fail on a board with no
+    // sound output (stream_open returns -1).
+    int  (*stream_open)(int rate, int channels);                            // 0 on success
+    int  (*stream_write)(const int16_t *pcm, int frames, int timeout_ms);
+    int  (*stream_queued)(void);
+    void (*stream_pause)(int on);
+    void (*stream_flush)(void);                                             // drop what is queued
+    void (*stream_level)(int volume, int pan);
+    void (*stream_close)(void);
+    // A second thread, for work that goes on while the window waits (decoding, reading a CD). One per
+    // program; it may use every call here except event(). It is ended with the program, so the program
+    // should tell it to finish and wait for thread_running() to say 0 before returning from app_main.
+    int  (*thread_start)(void (*fn)(void *arg), void *arg, int stack_bytes); // 0 on success
+    int  (*thread_running)(void);
+    // The system's open/save dialog, and the files in a folder. These take full paths ("/disk/Music/a.wav",
+    // as fopen does). dir_list writes each name on a line of its own, folders ending in '/'; returns how many.
+    int  (*file_dialog)(int save, const char *title, char *path, int size);  // 1 if a file was chosen
+    int  (*dir_list)(const char *dir, char *buf, int size);                  // count, or -1
+    // One window for every file: after single_instance(), opening another file with this program
+    // hands it to the running one (a BV_OPEN event) instead of starting a second copy.
+    void (*single_instance)(void);
+    int  (*open_next)(char *path, int size);                                 // 1 and a path, or 0
+    // Audio CDs in a USB CD/DVD drive
+    int  (*cd_disc)(bv_cd_disc_t *disc);                                     // BV_CD_*: no drive, no disc, ready
+    int  (*cd_read)(uint32_t id, uint32_t lba, int sectors, void *buf);      // 0, BV_CD_ERROR or BV_CD_CHANGED; <= 64 sectors
+    int  (*cd_text)(uint32_t id, int track, int field, char *buf, int size); // CD-TEXT (track 0 = the album), length or 0
+    int  (*cd_eject)(void);                                                  // opens the tray; 0 on success
 } bevel_api_t;
 
 int app_main(const bevel_api_t *os, const char *arg);

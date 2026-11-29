@@ -92,12 +92,15 @@ bool storage_init(void)
             extern const char sym##_end[] asm("_binary_" #sym "_elf_end"); \
             char what[32]; \
             snprintf(what, sizeof(what), "restoring %s", #file); \
-            boot_sub(BOOT_STAGE_DRIVE, k + 1, 7, what); k++; \
+            boot_sub(BOOT_STAGE_DRIVE, k < 7 ? k + 1 : 7, 7, what); k++; \
             restore_file(DISK_ROOT "/Apps/" file, sym##_start, sym##_end - sym##_start, true); } while (0)
         int k = 3;      // "folders" was block 3, so the programs are blocks 4..7 of the drive stage
         BUNDLED(Snake, "Snake.elf");
         BUNDLED(Hello, "Hello.elf");
         BUNDLED(CrashTest, "CrashTest.elf");
+#if BOARD_HAS_AUDIO
+        BUNDLED(Player, "Player.elf");      // the music player: WAV, MP3 and audio CDs
+#endif
         BUNDLED(Doom, "Doom.elf");
         extern const char pic_start[] asm("_binary_Bevel_bmp_start");
         extern const char pic_end[] asm("_binary_Bevel_bmp_end");

@@ -44,6 +44,7 @@ at 2x, not photos. More in [captures/](captures/), all from the real board.
 - [How it works](#how-it-works)
 - [Building and flashing](#building-and-flashing)
 - [Apps and files](#apps-and-files)
+- [Music player](#music-player)
 - [Doom](#doom)
 - [Limitations](#limitations)
 - [What the human did](#what-the-human-did)
@@ -58,9 +59,10 @@ at 2x, not photos. More in [captures/](captures/), all from the real board.
   every shortcut).
 - Built-in programs: Files, Text Editor, Picture Viewer (BMP, PNG and baseline JPEG: 16-bit colour on the P4, dithered to 64 colours on the S3), Terminal,
   Settings (on the P4 also a desktop picture), System Information, Tasks, Help, Benchmark, Widget Gallery, Network (Wi-Fi) and
-  Browser. On the P4 board also Camera (live picture, pictures saved as BMP) and Sound Player.
-- Loadable programs: ELF files in `/disk/Apps`, run in their own task through a 24-function API
-  (`apps/bevel.h`). Included: Snake (4.8 KB), Hello, CrashTest and Doom.
+  Browser. On the P4 board also Camera (live picture, pictures saved as BMP).
+- Loadable programs: ELF files in `/disk/Apps`, run in their own task (and optionally a second
+  thread) through the function table in `apps/bevel.h`. Included: Snake (4.8 KB), Hello, CrashTest,
+  Doom and, on the P4 board, [Player](#music-player): WAV, MP3 and audio CDs.
 - A crash in an app's own code becomes an error dialog and the desktop keeps running; a hung app
   is marked "not responding" and can be ended.
 - Remote screen: with Settings > Remote access switched on, `http://<board address>/` in a browser
@@ -303,9 +305,33 @@ tools/build_apps.sh esp32s3               # apps/*.c -> disk/Apps/esp32s3/*.elf 
 python3 tools/bv.py put disk/Apps/esp32s3/Snake.elf /disk/Apps/Snake.elf
 ```
 
-Or rebuild and flash the firmware, which embeds the four programs of whichever board you are
-building and writes them to the drive on the next boot. Run an app from Files, the Bevel menu
-(Programs), or the Terminal (`run Snake`).
+Or rebuild and flash the firmware, which embeds the programs of whichever board you are building
+and writes them to the drive on the next boot. Run an app from Files, the Bevel menu (Programs), or
+the Terminal (`run Snake`).
+
+## Music player
+
+`apps/Player.c` is the P4 board's music player, a loadable program like the games (the S3 board has no
+sound output, so it is neither built nor embedded there). The desktop's Player icon starts it, and
+opening a `.wav` or `.mp3` file in Files hands the file to it; a second file goes to the window that is
+already open rather than starting another copy.
+
+- **Plays** WAV (8, 16, 24 or 32-bit PCM and 32-bit float, any rate from 4 to 96 kHz), MP3 (MPEG-1 and 2
+  Layer III, CBR and VBR, with [minimp3](third_party/minimp3/README.md), public domain) and audio CDs
+  in a USB CD/DVD drive, read as raw CD-DA through the ATAPI driver at 4x, with de-emphasis for discs
+  mastered with pre-emphasis.
+- **Playlist** of files and CD tracks: ADD a file, DIR every WAV and MP3 in a folder, CD the disc's
+  tracks (an audio CD put in while the playlist is empty is added by itself), REM, CLR. Titles come from
+  ID3v2 and ID3v1 tags and CD-TEXT. The list, the volume and the switches are kept in
+  `/disk/System/Player.ini` and `Player.m3u`.
+- **Window**: its own skin, drawn in true colour, with a spectrum analyser or oscilloscope (click it),
+  the time (click for the time left), bit rate, sample rate and channels, volume and balance sliders,
+  a position bar, shuffle and repeat. Eject opens the CD tray (or, with no drive, adds a file).
+  Keys: Z X C V B for previous, play, pause, stop and next; Space pauses, Left and Right seek 5 s,
+  `+` and `-` set the volume.
+- **How**: a second thread decodes and feeds the OS mixer's music stream, which holds about 3 s, so a
+  CD spinning up or a file dialog does not interrupt the sound. Tracks of the same sample rate follow
+  each other with no gap; a change of rate waits for the queued sound to finish first.
 
 ## Doom
 
@@ -342,7 +368,8 @@ To rebuild `Doom.elf` from source: `tools/build_doom.sh esp32s3` or `tools/build
   1 GB stick on the S3). **Sticks must be FAT formatted**, exFAT and NTFS are not supported, and only
   one is used at a time. The same goes for floppy drives and optical drives: one of each. Reading a
   DVD reached about 770 KB/s on the P4, and a floppy reads at about 25 KB/s, the drive's own speed.
-  Audio CDs are not mounted (they have no files), and a floppy disk is not formatted from the OS.
+  Audio CDs are not mounted (they have no files): the Player plays them. A floppy disk is not
+  formatted from the OS.
 - **The browser is text only:** no images, JavaScript, style sheets or form POSTs. Google search
   needs JavaScript and fails; typing words in the address bar searches FrogFind instead.
 - **The Wi-Fi password is stored in plain text** on the drive (`/disk/System/wifi.ini`).
@@ -401,12 +428,14 @@ main/            the OS: video, compositor, window manager, toolkit, shell, apps
                  USB input, Wi-Fi, browser, serial channel. board.h says which board is being built;
                  display_dsi.c is the P4 panel, display_vga.c plus vga.c the S3 scan-out
 main/assets/     fonts, icons and cursors as C arrays (generated by tools/assets/gen_assets.py)
-apps/            loadable apps and the app API header (bevel.h); apps/doom/ is the Doom port
+apps/            loadable apps and the app API header (bevel.h); apps/doom/ is the Doom port,
+                 Player.c the music player (app_font.h: the UI font, from tools/gen_app_font.py)
 disk/            files the firmware embeds and writes to the drive (Apps/esp32s3/ and Apps/esp32p4/
                  hold the prebuilt ELF programs, plus Welcome.txt, Bevel.bmp and the chime)
 tools/           bv.py serial tool, build/flash scripts (they take a target), tests (kbtest.py,
                  powercut.py), asset sources
-third_party/     doomgeneric (GPL v2); the Doom WAD is fetched, not committed
+third_party/     doomgeneric (GPL v2); minimp3 (CC0) for the music player; the Doom WAD is fetched,
+                 not committed
 enclosure/       Blender scripts, STLs and renders for the 3D-printed box
 captures/        framebuffer screenshots from the real board
 docs/            design notes, performance log, hardware notes, the build brief, session summaries,

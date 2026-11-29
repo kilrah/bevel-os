@@ -13,7 +13,7 @@ const app_def_t os_apps[] = {
     {"Camera",    "&Camera",             &icon16_camera,   &icon32_camera,   app_camera,   APP_ON_DESKTOP},
 #endif
 #if BOARD_HAS_AUDIO
-    {"Player",    "Sound &Player",       &icon16_sound,    &icon32_sound,    app_player,   APP_ON_DESKTOP},
+    {"Player",    "Music &Player",       &icon16_sound,    &icon32_sound,    app_player,   APP_ON_DESKTOP},   // runs Apps/Player.elf
 #endif
     {"Network",   "&Network",            &icon16_computer, &icon32_computer, app_network,  APP_ON_DESKTOP},
     {"Terminal",  "T&erminal",           &icon16_terminal, &icon32_terminal, app_terminal, APP_ON_DESKTOP},

@@ -3,7 +3,7 @@
 // is set up over I2C and has a single (mono) DAC. Both are wired as in the esp32_usb_cd_player project.
 //
 // A mixer task runs at 44.1 kHz stereo. It mixes up to eight one-shot voices (system sounds, game
-// effects; any sample rate, resampled by stepping) and one stream (the sound player), applies the
+// effects; any sample rate, resampled by stepping) and one stream (a music player app), applies the
 // master volume and writes to the I2S driver, whose blocking write paces the task.
 //
 // On a board with nothing to drive (BOARD_HAS_AUDIO = 0) the calls still exist and answer "no sound
@@ -34,7 +34,7 @@ int audio_system_sounds = 1;
 #define RATE        44100
 #define BLOCK       256
 #define VOICES      8
-#define RING_FRAMES 16384          // stream buffer, in source frames (power of two)
+#define RING_FRAMES 131072         // stream buffer, in source frames (power of two): 3 s at 44.1 kHz, 512 KB
 
 static const char *TAG = "audio";
 
@@ -59,6 +59,7 @@ static struct {
     volatile uint32_t rd, wr;   // frame counters (free running)
     uint32_t frac, step;
     int rate, channels;
+    volatile int vl, vr;        // 0..256
     volatile bool open, paused;
     void *owner;
 } s_st;
@@ -107,10 +108,11 @@ static void mix_block(int32_t *acc)
     }
     if (s_st.open && !s_st.paused) {
         uint32_t rd = s_st.rd, wr = s_st.wr;
+        int vl = s_st.vl, vr = s_st.vr;
         for (int i = 0; i < BLOCK && rd != wr; i++) {
             const int16_t *f = &s_st.ring[(rd & (RING_FRAMES - 1)) * 2];
-            acc[i * 2] += f[0];
-            acc[i * 2 + 1] += f[1];
+            acc[i * 2] += f[0] * vl >> 8;
+            acc[i * 2 + 1] += f[1] * vr >> 8;
             s_st.frac += s_st.step;
             uint32_t adv = s_st.frac >> 16;
             s_st.frac &= 0xFFFF;
@@ -317,6 +319,7 @@ bool audio_stream_open(int rate, int channels, void *owner)
         s_st.frac = 0;
         s_st.step = (uint32_t)(((uint64_t)rate << 16) / RATE);
         s_st.rate = rate; s_st.channels = channels;
+        s_st.vl = s_st.vr = 256;
         s_st.paused = false;
         s_st.owner = owner;
         s_st.open = true;
@@ -356,7 +359,33 @@ int audio_stream_pending_ms(void)
     return (int)((uint64_t)(s_st.wr - s_st.rd) * 1000 / s_st.rate);
 }
 
+int audio_stream_pending_frames(void)
+{
+    if (!s_st.open) return 0;
+    return (int)(s_st.wr - s_st.rd);
+}
+
 void audio_stream_pause(bool on) { s_st.paused = on; }
+
+// Under the lock, so the mixer is not half-way through the ring when it empties.
+void audio_stream_flush(void)
+{
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_st.rd = s_st.wr;
+    s_st.frac = 0;
+    xSemaphoreGive(s_lock);
+}
+
+void audio_stream_level(int vol, int pan)
+{
+    vol = vol < 0 ? 0 : vol >= 255 ? 256 : vol;     // 255 is full level, no loss
+    pan = pan < 0 ? 0 : pan > 255 ? 255 : pan;
+    int l = pan <= 128 ? 256 : (255 - pan) * 2, r = pan >= 128 ? 256 : pan * 2;
+    s_st.vl = vol * l >> 8;
+    s_st.vr = vol * r >> 8;
+}
+
+bool audio_stream_owned_by(void *owner) { return s_st.open && s_st.owner == owner; }
 
 void audio_stream_close(void)
 {
@@ -506,7 +535,11 @@ void audio_stop_owner(void *owner) { }
 bool audio_stream_open(int rate, int channels, void *owner) { return false; }
 int audio_stream_write(const int16_t *pcm, int frames, int timeout_ms) { return 0; }
 int audio_stream_pending_ms(void) { return 0; }
+int audio_stream_pending_frames(void) { return 0; }
 void audio_stream_pause(bool on) { }
+void audio_stream_flush(void) { }
+void audio_stream_level(int vol, int pan) { }
+bool audio_stream_owned_by(void *owner) { return false; }
 void audio_stream_close(void) { }
 
 void audio_chime(int which) { }

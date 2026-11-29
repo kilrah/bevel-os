@@ -29,11 +29,17 @@ bool audio_playing(int voice);
 void audio_stop(int voice);
 void audio_stop_owner(void *owner);
 
-// One stream for long material (the sound player): 16-bit samples, written in pieces.
+// One stream for long material (a music player): 16-bit samples, written in pieces. It holds about
+// 3 s at 44.1 kHz, so a CD drive spinning up or a slow USB stick does not interrupt the sound; what is
+// queued is played at the stream's own level, so a volume change is heard at once and not 3 s later.
 bool audio_stream_open(int rate, int channels, void *owner);
 int  audio_stream_write(const int16_t *pcm, int frames, int timeout_ms);   // frames accepted
 int  audio_stream_pending_ms(void);                                       // not yet played
+int  audio_stream_pending_frames(void);                                   // the same, in the stream's frames
 void audio_stream_pause(bool on);
+void audio_stream_flush(void);                                            // drop what is queued (a seek)
+void audio_stream_level(int vol, int pan);                                // 0..255, pan 0 (left)..255 (right)
+bool audio_stream_owned_by(void *owner);
 void audio_stream_close(void);
 
 void audio_chime(int which);    // system sounds; silent when they are switched off

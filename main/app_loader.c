@@ -4,6 +4,11 @@
 // function table in apps/bevel.h. It draws into a private canvas (PSRAM) that the compositor
 // blits, so a slow or hung app never blocks the desktop. Faults inside an app task are caught
 // and turned into an error dialog; the task list can end an app that stopped responding.
+//
+// An app may start one second thread (thread_start), for work that must go on while its window
+// waits for the user: the music player decodes in one. Both of an app's tasks count as the app for
+// every OS call, and each is ended outside an OS call (its own in_api counter says when) so a lock
+// held inside the OS is never left behind.
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -38,6 +43,7 @@
 #include "os.h"
 #include "fsutil.h"
 #include "comp.h"
+#include "usb_media.h"
 #include "../apps/bevel.h"
 
 #define MAX_APPS 4
@@ -45,12 +51,21 @@
 #define APP_MAGIC 0x42564C31  // "BVL1"
 
 typedef struct mem_hdr { struct mem_hdr *next, *prev; uint32_t size; uint32_t magic; } mem_hdr_t;
+typedef struct pend { struct pend *next; char path[]; } pend_t;  // a file handed to a running app
 
 typedef struct {
     bool used, crashed, closing;
     int id;
     char name[40], path[300];
     TaskHandle_t task;
+    TaskHandle_t worker;        // the app's second thread, or NULL
+    void (*wfn)(void *);
+    void *warg;
+    volatile bool worker_done;  // its function returned: it waits, suspended, to be deleted with the app
+    TaskHandle_t crash_task;    // which of the two faulted
+    bool single;                // later runs hand their file to this one (single_instance)
+    char *arg;                  // what it was started with, or NULL
+    pend_t *pending;            // files handed over, oldest first
     esp_elf_t elf;
     window_t *win;
     widget_t *canvas_w;
@@ -59,7 +74,7 @@ typedef struct {
     int overlay;                // true-colour layer over the canvas, or -1
     gfx_t g;
     QueueHandle_t q;
-    volatile int in_api;
+    volatile int in_api, w_in_api;  // inside an OS call: the main task, the worker
     volatile uint32_t last_poll_ms;
     mem_hdr_t *mem;
     FILE *files[MAX_APP_FILES];
@@ -69,6 +84,7 @@ typedef struct {
 
 static app_t s_apps[MAX_APPS];
 static int s_next_id = 1;
+static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;   // an app's lists, used by both of its tasks
 static const bevel_api_t s_api;
 static void *api_alloc(int bytes);
 static void api_free(void *p);
@@ -76,8 +92,15 @@ static void api_free(void *p);
 static app_t *cur_app(void)
 {
     TaskHandle_t t = xTaskGetCurrentTaskHandle();
-    for (int i = 0; i < MAX_APPS; i++) if (s_apps[i].used && s_apps[i].task == t) return &s_apps[i];
+    for (int i = 0; i < MAX_APPS; i++)
+        if (s_apps[i].used && (s_apps[i].task == t || (s_apps[i].worker && s_apps[i].worker == t))) return &s_apps[i];
     return NULL;
+}
+
+// The in_api counter of whichever of the app's tasks is running
+static volatile int *api_count(app_t *a)
+{
+    return a->worker && xTaskGetCurrentTaskHandle() == a->worker ? &a->w_in_api : &a->in_api;
 }
 
 static app_t *app_by_id(int id)
@@ -86,9 +109,9 @@ static app_t *app_by_id(int id)
     return NULL;
 }
 
-#define ENTER app_t *a = cur_app(); if (!a) return; a->in_api++
-#define ENTER_R(r) app_t *a = cur_app(); if (!a) return r; a->in_api++
-#define LEAVE a->in_api--
+#define ENTER app_t *a = cur_app(); if (!a) return; volatile int *in_api_ = api_count(a); (*in_api_)++
+#define ENTER_R(r) app_t *a = cur_app(); if (!a) return r; volatile int *in_api_ = api_count(a); (*in_api_)++
+#define LEAVE (*in_api_)--
 
 // ---------------------------------------------------------------- GUI side of an app window
 
@@ -118,9 +141,15 @@ static bool cv_key(widget_t *w, const event_t *e)
 static void cv_mouse(widget_t *w, int type, int x, int y, int btn, int clicks)
 {
     app_t *a = w->win->user;
-    if (!a || type == EV_WHEEL) return;
+    if (!a) return;
+    if (type == EV_WHEEL) {
+        bv_event_t b = {.type = BV_WHEEL, .key = (uint8_t)(int8_t)(btn > 100 ? 100 : btn < -100 ? -100 : btn), .x = x, .y = y};
+        push_event(a, &b);
+        return;
+    }
+    if (type != EV_MOUSE_DOWN && type != EV_MOUSE_UP && type != EV_MOUSE_MOVE) return;
     bv_event_t b = {.type = type == EV_MOUSE_DOWN ? BV_MOUSE_DOWN : type == EV_MOUSE_UP ? BV_MOUSE_UP : BV_MOUSE_MOVE,
-                    .button = btn, .x = x, .y = y};
+                    .button = btn, .x = x, .y = y, .repeat = type == EV_MOUSE_DOWN ? (uint8_t)clicks : 0};
     if (b.type == BV_MOUSE_MOVE && a->q && uxQueueMessagesWaiting(a->q) > 8) return; // do not flood a slow app
     push_event(a, &b);
 }
@@ -155,7 +184,8 @@ static void gui_open(void *arg)
     gfx_init(&a->g, a->canvas, a->cw, 0, 0, a->cw, a->ch);
     window_t *w = wm_create(r->title, r->w, r->h, 0);
     if (!w) return;
-    w->icon = strcasestr(a->name, "snake") || strcasestr(a->name, "doom") ? &icon16_game : &icon16_app;
+    w->icon = strcasestr(a->name, "snake") || strcasestr(a->name, "doom") ? &icon16_game
+            : strcasestr(a->name, "player") ? &icon16_sound : &icon16_app;
     w->user = a;
     w->task_id = a->id;
     w->on_close = appwin_close;
@@ -322,10 +352,13 @@ static void *api_alloc(int bytes)
     if (bytes > 0 && bytes <= BOARD_APP_MEM_MAX) {
         mem_hdr_t *h = heap_caps_malloc(sizeof(mem_hdr_t) + bytes, MALLOC_CAP_SPIRAM);
         if (h) {
-            h->size = bytes; h->magic = APP_MAGIC; h->prev = NULL; h->next = a->mem;
+            h->size = bytes; h->magic = APP_MAGIC; h->prev = NULL;
+            portENTER_CRITICAL(&s_mux);
+            h->next = a->mem;
             if (a->mem) a->mem->prev = h;
             a->mem = h;
             a->mem_bytes += bytes;
+            portEXIT_CRITICAL(&s_mux);
             res = h + 1;
         }
     }
@@ -339,10 +372,12 @@ static void api_free(void *p)
     ENTER;
     mem_hdr_t *h = (mem_hdr_t *)p - 1;
     if (h->magic == APP_MAGIC) {   // ignore pointers that did not come from alloc
+        portENTER_CRITICAL(&s_mux);
         h->magic = 0;
         if (h->prev) h->prev->next = h->next; else a->mem = h->next;
         if (h->next) h->next->prev = h->prev;
         a->mem_bytes -= h->size;
+        portEXIT_CRITICAL(&s_mux);
         free(h);
     }
     LEAVE;
@@ -410,6 +445,171 @@ static void api_flush16(void)
     if (a && a->overlay >= 0) disp_overlay_update(a->overlay);
 }
 
+// --- API version 3: the music stream, a second thread, file dialogs, folders, audio CDs
+
+static int api_stream_open(int rate, int channels)
+{
+    ENTER_R(-1);
+    int r = audio_stream_open(rate, channels, a) ? 0 : -1;
+    LEAVE;
+    return r;
+}
+// Blocks for up to timeout_ms while the stream is full, so it counts as inside the OS.
+static int api_stream_write(const int16_t *pcm, int frames, int timeout_ms)
+{
+    ENTER_R(0);
+    int r = pcm && frames > 0 && audio_stream_owned_by(a) ? audio_stream_write(pcm, frames, timeout_ms < 0 ? 0 : timeout_ms > 2000 ? 2000 : timeout_ms) : 0;
+    LEAVE;
+    return r;
+}
+#define MINE(stmt) do { app_t *a = cur_app(); if (a && audio_stream_owned_by(a)) { stmt; } } while (0)
+static int api_stream_queued(void) { int n = 0; MINE(n = audio_stream_pending_frames()); return n; }
+static void api_stream_pause(int on) { MINE(audio_stream_pause(on)); }
+static void api_stream_flush(void) { MINE(audio_stream_flush()); }
+static void api_stream_level(int volume, int pan) { MINE(audio_stream_level(volume, pan)); }
+static void api_stream_close(void) { MINE(audio_stream_close()); }
+
+static void worker_task(void *arg)
+{
+    app_t *a = arg;
+    a->wfn(a->warg);
+    a->worker_done = true;
+    for (;;) vTaskSuspend(NULL);    // deleted with the app (app_release), never by itself
+}
+
+static int api_thread_start(void (*fn)(void *), void *arg, int stack_bytes)
+{
+    ENTER_R(-1);
+    int r = -1;
+    if (fn && !a->worker && api_count(a) == &a->in_api) {
+        a->wfn = fn; a->warg = arg; a->worker_done = false;
+        stack_bytes = stack_bytes < 4096 ? 4096 : stack_bytes > 32768 ? 32768 : stack_bytes;
+        // one above the app's own task, so a busy window does not starve it; internal RAM like the other stack
+        // straight into a->worker: FreeRTOS stores the handle before the task can run, and at a higher
+        // priority on the same core it runs at once, where cur_app() must already know it
+        if (xTaskCreatePinnedToCore(worker_task, a->name, stack_bytes, a, 4, &a->worker, SYS_CORE) == pdPASS) r = 0;
+        else a->worker = NULL;
+    }
+    LEAVE;
+    return r;
+}
+
+static int api_thread_running(void)
+{
+    app_t *a = cur_app();
+    return a && a->worker && !a->worker_done;
+}
+
+typedef struct { app_t *a; int save; const char *title; char *path; int size, res; } fd_req_t;
+static void gui_file_dialog(void *arg)
+{
+    fd_req_t *r = arg;
+    r->res = file_dialog(r->a->win, r->save, r->title, r->path, r->size);
+}
+
+static int api_file_dialog(int save, const char *title, char *path, int size)
+{
+    ENTER_R(0);
+    int res = 0;
+    if (path && size > 1) {
+        fd_req_t r = {a, save, title ? title : (save ? "Save" : "Open"), path, size, 0};
+        ev_call_sync(gui_file_dialog, &r);
+        res = r.res;
+    }
+    a->last_poll_ms = os_uptime_ms();
+    LEAVE;
+    return res;
+}
+
+static int api_dir_list(const char *dir, char *buf, int size)
+{
+    ENTER_R(-1);
+    int n = -1;
+    fs_entry_t *all = NULL;
+    if (dir && buf && size > 0 && !strstr(dir, "..") && (n = fs_list(dir, &all)) >= 0) {
+        int used = 0, count = 0;
+        buf[0] = 0;
+        for (int i = 0; i < n; i++) {
+            int len = strlen(all[i].name), need = len + (all[i].is_dir ? 2 : 1);
+            if (used + need >= size) break;
+            memcpy(buf + used, all[i].name, len);
+            used += len;
+            if (all[i].is_dir) buf[used++] = '/';
+            buf[used++] = '\n';
+            count++;
+        }
+        buf[used] = 0;
+        n = count;
+    }
+    free(all);
+    LEAVE;
+    return n;
+}
+
+static void api_single_instance(void)
+{
+    app_t *a = cur_app();
+    if (a) a->single = true;
+}
+
+static int api_open_next(char *path, int size)
+{
+    app_t *a = cur_app();
+    if (!a || !path || size <= 0) return 0;
+    portENTER_CRITICAL(&s_mux);
+    pend_t *p = a->pending;
+    if (p) a->pending = p->next;
+    portEXIT_CRITICAL(&s_mux);
+    if (!p) return 0;
+    strlcpy(path, p->path, size);
+    free(p);
+    return 1;
+}
+
+static int api_cd_disc(bv_cd_disc_t *disc)
+{
+    ENTER_R(BV_CD_NO_DRIVE);
+    int state = BV_CD_NO_DRIVE;
+    media_cd_track_t *t = disc ? heap_caps_malloc(sizeof(media_cd_track_t) * 99, MALLOC_CAP_SPIRAM) : NULL;
+    if (t) {
+        int n = 0;
+        uint32_t gen = 0;
+        state = media_cd_disc(&gen, &n, t, 99);
+        memset(disc, 0, sizeof(*disc));
+        disc->id = gen;
+        disc->tracks = n;
+        for (int i = 0; i < n; i++)
+            disc->track[i] = (bv_cd_track_t){t[i].number, t[i].audio, t[i].preemphasis, 0, t[i].lba, t[i].sectors};
+        free(t);
+    }
+    LEAVE;
+    return state == MEDIA_CD_READY ? BV_CD_READY : state == MEDIA_CD_EMPTY ? BV_CD_EMPTY : BV_CD_NO_DRIVE;
+}
+
+static int api_cd_read(uint32_t id, uint32_t lba, int sectors, void *buf)
+{
+    ENTER_R(BV_CD_ERROR);
+    int r = buf && sectors > 0 && sectors <= 64 ? media_cd_read_audio(id, lba, sectors, buf) : MEDIA_CD_ERROR;
+    LEAVE;
+    return r == MEDIA_CD_OK ? 0 : r == MEDIA_CD_CHANGED ? BV_CD_CHANGED : BV_CD_ERROR;
+}
+
+static int api_cd_text(uint32_t id, int track, int field, char *buf, int size)
+{
+    ENTER_R(0);
+    int r = buf ? media_cd_text(id, track, field, buf, size) : 0;
+    LEAVE;
+    return r;
+}
+
+static int api_cd_eject(void)
+{
+    ENTER_R(-1);
+    int r = usb_storage_eject_volume(CD_ROOT) ? 0 : -1;
+    LEAVE;
+    return r;
+}
+
 // ---------------------------------------------------------------- C library for apps
 // Apps may also link against the C library. Memory and files go through these wrappers so that
 // everything is returned when the app ends or is ended, and exit() ends the app, not the OS.
@@ -458,7 +658,9 @@ static FILE *app_fopen(const char *path, const char *mode)
     FILE *f = fopen(fix_path(path, buf, sizeof(buf)), mode);
     if (f) {
         int i;
+        portENTER_CRITICAL(&s_mux);
         for (i = 0; i < MAX_APP_FILES; i++) if (!a->files[i]) { a->files[i] = f; break; }
+        portEXIT_CRITICAL(&s_mux);
         if (i == MAX_APP_FILES) { fclose(f); f = NULL; }
     }
     LEAVE;
@@ -469,7 +671,11 @@ static int app_fclose(FILE *f)
 {
     ENTER_R(-1);
     int r = -1;
-    for (int i = 0; i < MAX_APP_FILES; i++) if (a->files[i] == f) { a->files[i] = NULL; r = fclose(f); break; }
+    bool mine = false;
+    portENTER_CRITICAL(&s_mux);
+    for (int i = 0; i < MAX_APP_FILES; i++) if (a->files[i] == f) { a->files[i] = NULL; mine = true; break; }
+    portEXIT_CRITICAL(&s_mux);
+    if (mine) r = fclose(f);
     LEAVE;
     return r;
 }
@@ -488,6 +694,10 @@ static void gui_app_exited(void *arg);
 static void app_exit(int code)
 {
     app_t *a = cur_app();
+    if (a && a->worker && xTaskGetCurrentTaskHandle() == a->worker) {
+        a->worker_done = true;          // exit() in the second thread ends that thread only
+        for (;;) vTaskSuspend(NULL);
+    }
     if (a) ev_call(gui_app_exited, a);
     vTaskDelete(NULL);
     for (;;) { }
@@ -559,6 +769,9 @@ static const bevel_api_t s_api = {
     api_text, api_text_width, api_blit, api_bevel, api_flush, api_flush_rect, api_file_read, api_file_write,
     api_ticks, api_sleep, api_random, api_alloc, api_free, api_msgbox, api_log, api_canvas,
     api_snd_play, api_snd_set, api_snd_playing, api_snd_stop, api_canvas16, api_flush16,
+    api_stream_open, api_stream_write, api_stream_queued, api_stream_pause, api_stream_flush, api_stream_level,
+    api_stream_close, api_thread_start, api_thread_running, api_file_dialog, api_dir_list, api_single_instance,
+    api_open_next, api_cd_disc, api_cd_read, api_cd_text, api_cd_eject,
 };
 
 // ---------------------------------------------------------------- lifecycle
@@ -569,9 +782,23 @@ static void gui_cleanup(void *arg)
     if (a->win) { a->win->user = NULL; a->win->on_close = NULL; wm_destroy(a->win); a->win = NULL; }
 }
 
-// Free everything an app owned. GUI task, after the app's task is gone.
+// Stop a task outside an OS call, so no lock is left held, and delete it. If it does not come out of
+// the OS within a second (a dialog it is waiting for, say) it is deleted anyway, as before.
+static void task_end(TaskHandle_t t, volatile int *in_api)
+{
+    for (int tries = 0; tries < 200; tries++) {
+        vTaskSuspend(t);
+        if (!*in_api) break;
+        vTaskResume(t);
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+    vTaskDelete(t);
+}
+
+// Free everything an app owned. GUI task, after the app's main task is gone.
 static void app_release(app_t *a)
 {
+    if (a->worker) { task_end(a->worker, &a->w_in_api); a->worker = NULL; }
     audio_stop_owner(a);
     gui_cleanup(a);
     if (a->overlay >= 0) { disp_overlay_free(a->overlay); a->overlay = -1; }
@@ -582,6 +809,10 @@ static void app_release(app_t *a)
     a->canvas = NULL;
     esp_elf_deinit(&a->elf);
     if (a->q) { vQueueDelete(a->q); a->q = NULL; }
+    for (pend_t *p = a->pending; p;) { pend_t *n = p->next; free(p); p = n; }
+    a->pending = NULL;
+    free(a->arg);
+    a->arg = NULL;
     a->used = false;
 }
 
@@ -596,7 +827,7 @@ static void gui_app_exited(void *arg)
 static void app_task(void *arg)
 {
     app_t *a = arg;
-    char *argv[2] = {(char *)&s_api, a->path};
+    char *argv[2] = {(char *)&s_api, a->arg ? a->arg : a->path};   // the file it was opened with, or its own path
     a->last_poll_ms = os_uptime_ms();
     esp_elf_request(&a->elf, 0, APP_MAGIC, argv);
     ev_call(gui_app_exited, a);
@@ -623,8 +854,9 @@ static void gui_app_crashed(void *arg)
     snprintf(msg, sizeof(msg), "%s has stopped because of %s (at 0x%08x, address 0x%08x).\n\nIt was closed. Everything else keeps running.",
              name, why, (unsigned)a->crash_pc, (unsigned)a->crash_addr);
     serial_printf("[app] %s crashed: cause %u pc %08x addr %08x\n", name, (unsigned)a->crash_cause, (unsigned)a->crash_pc, (unsigned)a->crash_addr);
-    vTaskDelete(a->task);
-    app_release(a);
+    vTaskDelete(a->crash_task);         // waiting in app_crash_landing
+    if (a->crash_task == a->worker) { a->worker = NULL; task_end(a->task, &a->in_api); }
+    app_release(a);                     // ends the worker if it was the main task that faulted
     msgbox(NULL, "Program error", msg, MB_ERROR, MB_OK);
 }
 
@@ -645,7 +877,8 @@ void IRAM_ATTR __wrap_xt_unhandled_exception(void *frame)
 {
     RvExcFrame *f = frame;
     app_t *a = xPortInIsrContext() ? NULL : cur_app();
-    if (!a || a->crashed || a->in_api || f->mcause >= 8) { __real_xt_unhandled_exception(frame); return; }
+    if (!a || a->crashed || *api_count(a) || f->mcause >= 8) { __real_xt_unhandled_exception(frame); return; }
+    a->crash_task = xTaskGetCurrentTaskHandle();
     a->crash_cause = f->mcause;
     a->crash_pc = f->mepc;
     a->crash_addr = RV_READ_CSR(mtval);
@@ -658,7 +891,8 @@ static void app_exception(XtExcFrame *frame)
 {
     extern void xt_unhandled_exception(XtExcFrame *frame);
     app_t *a = xPortInIsrContext() ? NULL : cur_app();
-    if (!a || a->crashed || a->in_api) { xt_unhandled_exception(frame); return; }
+    if (!a || a->crashed || *api_count(a)) { xt_unhandled_exception(frame); return; }
+    a->crash_task = xTaskGetCurrentTaskHandle();
     a->crash_cause = frame->exccause;
     a->crash_pc = frame->pc;
     a->crash_addr = frame->excvaddr;
@@ -683,8 +917,37 @@ void app_loader_init(void)
 #endif
 }
 
-void os_run_elf(const char *path)
+// A program that asked for one window (single_instance) and is running already gets the file instead.
+static bool hand_over(const char *path, const char *arg)
 {
+    for (int i = 0; i < MAX_APPS; i++) {
+        app_t *a = &s_apps[i];
+        if (!a->used || !a->single || strcasecmp(a->path, path)) continue;
+        if (arg && arg[0]) {
+            pend_t *p = malloc(sizeof(pend_t) + strlen(arg) + 1);
+            if (p) {
+                strcpy(p->path, arg);
+                p->next = NULL;
+                portENTER_CRITICAL(&s_mux);
+                pend_t **e = &a->pending;
+                while (*e) e = &(*e)->next;
+                *e = p;
+                portEXIT_CRITICAL(&s_mux);
+                bv_event_t b = {.type = BV_OPEN};
+                push_event(a, &b);
+            }
+        }
+        if (a->win) wm_activate(a->win);
+        return true;
+    }
+    return false;
+}
+
+void os_run_elf(const char *path) { os_run_elf_arg(path, NULL); }
+
+void os_run_elf_arg(const char *path, const char *arg)
+{
+    if (hand_over(path, arg)) return;
     app_t *a = NULL;
     for (int i = 0; i < MAX_APPS; i++) if (!s_apps[i].used) { a = &s_apps[i]; break; }
     if (!a) { msgbox(NULL, "Programs", "Too many programs are running. Close one first.", MB_WARN, MB_OK); return; }
@@ -717,6 +980,7 @@ void os_run_elf(const char *path)
     if (dot) *dot = 0;
     a->id = s_next_id++;
     a->image_bytes = len;
+    if (arg && arg[0]) a->arg = strdup(arg);
     a->q = xQueueCreate(32, sizeof(bv_event_t));
     a->used = true;
     // big programs (Doom) recurse deeply; the stack must be internal RAM because the drive is flash
@@ -746,15 +1010,8 @@ bool os_task_kill(int task_id)
 {
     app_t *a = app_by_id(task_id);
     if (!a) return false;
-    // Stop it outside of an OS call, so no lock is left held.
-    for (int tries = 0; tries < 200; tries++) {
-        vTaskSuspend(a->task);
-        if (!a->in_api) break;
-        vTaskResume(a->task);
-        vTaskDelay(pdMS_TO_TICKS(5));
-    }
-    vTaskDelete(a->task);
-    app_release(a);
+    task_end(a->task, &a->in_api);     // outside of an OS call, so no lock is left held
+    app_release(a);                     // and the worker the same way
     return true;
 }
 
@@ -814,6 +1071,13 @@ void app_launch_sd(int i)
     char p[300];
     snprintf(p, sizeof(p), DISK_ROOT "/Apps/%s", s_sd_file[i]);
     os_run_elf(p);
+}
+
+// The desktop's Player icon and sound files open the music player, which is a program on the drive
+// (apps/Player.c) rather than part of the OS. It keeps one window: a second file joins its playlist.
+void app_player(const char *arg)
+{
+    os_run_elf_arg(DISK_ROOT "/Apps/Player.elf", arg);
 }
 
 void app_loader_start(void)
