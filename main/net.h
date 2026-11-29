@@ -29,4 +29,5 @@ const char *net_error_text(int code);
 // Remote screen (remote.c): a web page on port 80 that shows the screen and takes mouse and keyboard.
 void remote_set(bool on);                              // Settings switch; it starts once the network stack is up
 bool remote_on(void);
+bool remote_stats(uint64_t *cpu_us, uint32_t *mem_bytes);   // Tasks window: CPU time so far and memory; false while off
 void remote_stack_ready(void);                         // net.c: the TCP/IP stack is running

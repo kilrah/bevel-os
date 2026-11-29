@@ -7,6 +7,7 @@
 // are switched on here and read as differences, so a counter that wraps between two samples costs
 // nothing. The S3 has no such counters.
 #include <string.h>
+#include <stdlib.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/idf_additions.h"
@@ -100,6 +101,48 @@ static void sample(void *arg)
     s_last_cache = c;
     s_st.have_cache = true;
 #endif
+}
+
+// CPU time of every task whose name starts with one of the prefixes (NULL-terminated), from a snapshot
+// of all tasks, so a task that ends meanwhile is simply missing; -1 if none exists.
+int64_t sysstats_runtime_of(const char *const *prefixes)
+{
+    int cap = (int)uxTaskGetNumberOfTasks() + 4;
+    TaskStatus_t *st = malloc(cap * sizeof(TaskStatus_t));
+    if (!st) return -1;
+    int n = (int)uxTaskGetSystemState(st, cap, NULL);
+    int64_t sum = -1;
+    for (int i = 0; i < n; i++)
+        for (const char *const *p = prefixes; *p; p++)
+            if (!strncmp(st[i].pcTaskName, *p, strlen(*p))) { sum = (sum < 0 ? 0 : sum) + (int64_t)st[i].ulRunTimeCounter; break; }
+    free(st);
+    return sum;
+}
+
+// For the serial console ("tasks"): every task, its core, priority and CPU time, and its share of one
+// core since the previous report (the first one gives the share since boot).
+void sysstats_task_report(void (*print)(const char *fmt, ...))
+{
+    static struct { TaskHandle_t t; uint64_t rt; } prev[64];
+    static int nprev;
+    static uint64_t prev_at;
+    int cap = (int)uxTaskGetNumberOfTasks() + 4;
+    TaskStatus_t *st = malloc(cap * sizeof(TaskStatus_t));
+    if (!st) return;
+    int n = (int)uxTaskGetSystemState(st, cap, NULL);
+    uint64_t now = sysstats_now_us(), span = now - prev_at;
+    print("%-16s core prio %10s %6s\n", "task", "cpu ms", "%core");
+    for (int i = 0; i < n; i++) {
+        uint64_t rt = st[i].ulRunTimeCounter, before = 0;
+        for (int k = 0; k < nprev; k++) if (prev[k].t == st[i].xHandle) before = prev[k].rt;
+        int core = (int)xTaskGetCoreID(st[i].xHandle);
+        print("%-16s %4s %4u %10u %5u%%\n", st[i].pcTaskName, core < 0 || core > 1 ? "any" : core ? "1" : "0",
+              (unsigned)st[i].uxCurrentPriority, (unsigned)(rt / 1000), (unsigned)(span ? (rt - before) * 100 / span : 0));
+    }
+    nprev = n < 64 ? n : 64;
+    for (int i = 0; i < nprev; i++) { prev[i].t = st[i].xHandle; prev[i].rt = st[i].ulRunTimeCounter; }
+    prev_at = now;
+    free(st);
 }
 
 void sysstats_start(void)

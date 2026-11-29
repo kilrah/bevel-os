@@ -25,6 +25,9 @@
 #include "input.h"
 #include "net.h"
 #include "os.h"
+#include "sysstats.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 
 static const char *TAG = "remote";
 
@@ -36,6 +39,8 @@ void remote_files_register(httpd_handle_t srv);     // remote_files.c
 #define NTILES (TCOLS * TROWS)
 
 static httpd_handle_t s_srv;
+static SemaphoreHandle_t s_stat_lock;
+static TaskHandle_t s_httpd_task;
 static bool s_want, s_stack_ready;
 static pixel_t *s_last;             // the screen as the tile versions describe it
 static uint32_t s_tver[NTILES];
@@ -263,12 +268,18 @@ static void start(void)
     };
     for (int i = 0; i < 3; i++) httpd_register_uri_handler(s_srv, &uris[i]);
     remote_files_register(s_srv);
+    xSemaphoreTake(s_stat_lock, portMAX_DELAY);
+    s_httpd_task = xTaskGetHandle("httpd");     // esp_http_server's task name
+    xSemaphoreGive(s_stat_lock);
     ESP_LOGI(TAG, "web access on, port %d", cfg.server_port);
 }
 
 static void stop(void)
 {
     if (!s_srv) return;
+    xSemaphoreTake(s_stat_lock, portMAX_DELAY);  // the Tasks window lets go of the server's task first
+    s_httpd_task = NULL;
+    xSemaphoreGive(s_stat_lock);
     httpd_stop(s_srv);                  // waits for the request under way, the only user of the copy
     s_srv = NULL;
     free(s_last);
@@ -281,6 +292,22 @@ static void stop(void)
 // copy) that can take a while. Settings, which switches it from the GUI task, must not hang on that.
 static TaskHandle_t s_ctl;
 
+// For the Tasks window, which reads the server's task from the GUI task: s_httpd_task is set once
+// the server runs and cleared before it stops, under s_stat_lock.
+
+bool remote_stats(uint64_t *cpu_us, uint32_t *mem_bytes)
+{
+    if (!s_stat_lock || xSemaphoreTake(s_stat_lock, pdMS_TO_TICKS(50)) != pdTRUE) return false;
+    bool on = s_httpd_task != NULL;
+    if (on) {
+        *cpu_us = sysstats_task_runtime(s_httpd_task) + sysstats_task_runtime(s_ctl);
+        // the screen copy, the tile versions and the server task's stack
+        *mem_bytes = (s_last ? (uint32_t)SCREEN_W * SCREEN_H * sizeof(pixel_t) : 0) + sizeof(s_tver) + 6144;
+    }
+    xSemaphoreGive(s_stat_lock);
+    return on;
+}
+
 static void ctl_task(void *arg)
 {
     for (;;) {
@@ -292,6 +319,7 @@ static void ctl_task(void *arg)
 
 static void poke(void)
 {
+    if (!s_stat_lock) s_stat_lock = xSemaphoreCreateMutex();
     if (!s_ctl) xTaskCreatePinnedToCore(ctl_task, "remote_ctl", 3072, NULL, 3, &s_ctl, SYS_CORE);
     if (s_ctl) xTaskNotifyGive(s_ctl);
 }

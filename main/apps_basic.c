@@ -95,9 +95,36 @@ void app_system(const char *arg)
 static window_t *s_tl;
 static widget_t *s_tl_list, *s_tl_perf;
 static int s_tl_timer;
+// Rows without a window: services the system runs.
+enum { SVC_WEB, SVC_NET, SVC_COUNT };
+static const struct { const char *name, *status; } s_svc[SVC_COUNT] = {
+    [SVC_WEB] = {"Web server (remote screen)", "Service"},
+    [SVC_NET] = {"Network stack", "Service"},
+};
+// The network stack's tasks: lwIP, the Ethernet driver's receive task, and on the P4 esp_hosted's link
+// to the ESP32-C6 that does the Wi-Fi (on the S3, the Wi-Fi driver's own task).
+static const char *const s_net_tasks[] = {"tcpip", "tiT", "emac", "sdio_", "eh_", "wifi", NULL};
+
 static window_t *s_tl_wins[24];
+static int s_tl_svc[24];          // for a row whose window is NULL
 static int s_tl_n;
 static char s_tl_mem[24][16], s_tl_cpu[24][8];
+
+// A service's share of both cores since the last look
+static int svc_cpu(int svc, uint64_t cpu_us)
+{
+    static uint64_t prev_us[SVC_COUNT], prev_at[SVC_COUNT];
+    static int pct[SVC_COUNT];
+    uint64_t now = sysstats_now_us();
+    if (prev_at[svc] && now - prev_at[svc] < 200000) return pct[svc];
+    if (prev_at[svc] && cpu_us >= prev_us[svc]) {    // a task that ended takes its time with it: keep the last figure
+        int p = (int)((cpu_us - prev_us[svc]) * 100 / ((now - prev_at[svc]) * SYSSTATS_CORES));
+        pct[svc] = p > 100 ? 100 : p;
+    }
+    prev_us[svc] = cpu_us;
+    prev_at[svc] = now;
+    return pct[svc];
+}
 
 static void tl_refresh(void *arg)
 {
@@ -115,6 +142,23 @@ static void tl_refresh(void *arg)
         int cpu = os_task_cpu(w->task_id), gui = wm_win_cpu(w);
         if (cpu < 0) cpu = gui; else if (gui > 0) cpu = cpu + gui > 100 ? 100 : cpu + gui;
         if (cpu >= 0) snprintf(s_tl_cpu[n], 8, "%d%%", cpu); else s_tl_cpu[n][0] = 0;
+        n++;
+    }
+    uint64_t web_us;
+    uint32_t web_mem;
+    if (n < 24 && remote_stats(&web_us, &web_mem)) {
+        s_tl_wins[n] = NULL;
+        s_tl_svc[n] = SVC_WEB;
+        snprintf(s_tl_mem[n], 16, "%u KB", (unsigned)((web_mem + 1023) / 1024));
+        snprintf(s_tl_cpu[n], 8, "%d%%", svc_cpu(SVC_WEB, web_us));
+        n++;
+    }
+    int64_t net_us = sysstats_runtime_of(s_net_tasks);
+    if (n < 24 && net_us >= 0) {
+        s_tl_wins[n] = NULL;
+        s_tl_svc[n] = SVC_NET;
+        strcpy(s_tl_mem[n], "-");     // lwIP's buffers come and go with the traffic
+        snprintf(s_tl_cpu[n], 8, "%d%%", svc_cpu(SVC_NET, (uint64_t)net_us));
         n++;
     }
     s_tl_n = n;
@@ -223,6 +267,14 @@ static const canvas_ops_t perf_ops = {perf_paint, NULL, NULL};
 static void tl_get(widget_t *lv, int i, lv_item_t *it)
 {
     window_t *w = s_tl_wins[i];
+    if (!w) {
+        it->text = s_svc[s_tl_svc[i]].name;
+        it->icon = &icon16_computer;
+        it->col[0] = s_svc[s_tl_svc[i]].status;
+        it->col[1] = s_tl_cpu[i];
+        it->col[2] = s_tl_mem[i];
+        return;
+    }
     it->text = w->title;
     it->icon = w->icon;
     it->col[0] = (w->flags & WIN_HUNG) ? "Not responding" : (w->flags & WIN_MINIMIZED) ? "Minimised" : "Running";
@@ -245,6 +297,12 @@ static void tl_switch(widget_t *b, int code)
 
 static void tl_end(widget_t *b, int code)
 {
+    int i = ui_listview_sel(s_tl_list);
+    if (i >= 0 && i < s_tl_n && !s_tl_wins[i]) {
+        msgbox(s_tl, "Tasks", s_tl_svc[i] == SVC_WEB ? "The web server is switched off in Settings."
+                                                     : "The network stack is part of the system and keeps running.", MB_INFO, MB_OK);
+        return;
+    }
     window_t *w = tl_selected();
     if (!w) return;
     if (!os_task_kill(w->task_id)) wm_destroy(w);   // system windows are simply destroyed

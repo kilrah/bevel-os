@@ -28,6 +28,7 @@
 #include "os.h"
 #include "mbedtls/base64.h"
 #include "esp_rom_crc.h"
+#include "sysstats.h"
 
 static FILE *s_put;   // file being uploaded (putopen / putdata / putclose)
 
@@ -324,6 +325,8 @@ static void handle_line(char *line)
         }
     } else if (!strcmp(line, "ping")) {
         out("pong\n");
+    } else if (!strcmp(line, "tasks")) {
+        sysstats_task_report(serial_printf);    // every task: core, priority, CPU time, share since the last look
     } else if (!os_serial_command(line, arg)) {
         ok = false;
     }

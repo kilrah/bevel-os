@@ -23,3 +23,5 @@ void sysstats_start(void);                          // GUI task; repeated calls 
 const sysstats_t *sysstats(void);
 uint64_t sysstats_task_runtime(void *task_handle);  // CPU time of a task so far, in microseconds
 uint64_t sysstats_now_us(void);
+int64_t sysstats_runtime_of(const char *const *prefixes);           // tasks named so: CPU time, -1 if none
+void sysstats_task_report(void (*print)(const char *fmt, ...));   // serial console: every task's CPU time
