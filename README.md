@@ -59,11 +59,11 @@ at 2x, not photos. More in [captures/](captures/), all from the real board.
   (Ctrl+Alt+Del). Everything works with the mouse alone and with the keyboard alone (F1 lists
   every shortcut).
 - Built-in programs: Files, Text Editor, Picture Viewer (BMP, PNG and baseline JPEG: 16-bit colour on the P4, dithered to 64 colours on the S3), Terminal,
-  Settings (on the P4 also a desktop picture), System Information, Tasks, Help, Benchmark, Widget Gallery, Network (Wi-Fi) and
-  Browser. On the P4 board also Camera (live picture, pictures saved as BMP).
+  Settings (on the P4 also a desktop picture), System Information, Tasks, Help, Benchmark, Widget Gallery and
+  Network (Wi-Fi). On the P4 board also Camera (live picture, pictures saved as BMP).
 - Loadable programs: ELF files in `/disk/Apps`, run in their own task (and optionally a second
-  thread) through the function table in `apps/bevel.h`. Included: Snake (4.8 KB), Hello, CrashTest,
-  Doom and, on the P4 board, [Player](#music-player): WAV, MP3 and audio CDs, and [WLED](#wled) for
+  thread) through the function table in `apps/bevel.h`. Included: the web Browser, Snake (4.8 KB),
+  Hello, CrashTest, Doom and, on the P4 board, [Player](#music-player): WAV, MP3 and audio CDs, and [WLED](#wled) for
   addressable LED strips on the expansion header.
 - A crash in an app's own code becomes an error dialog and the desktop keeps running; a hung app
   is marked "not responding" and can be ended.
@@ -212,10 +212,13 @@ C and a little assembly). The full description is in [docs/OS-REPORT.md](docs/OS
   `elf_loader` into PSRAM, each in its own task with a private canvas. Apps see only the function
   table in `apps/bevel.h` plus a small C-library table; their memory and open files are tracked
   and released when they exit or are ended.
-- **Wi-Fi and browser** (`main/net.c`, `main/app_net.c`, `main/app_browser.c`): the radio starts
-  only when the Network panel or browser is opened or a network is saved. The browser does HTTP and
-  HTTPS GET, follows redirects, and lays out HTML as text: headings, lists, links, preformatted
-  text and simple search forms, pages up to 2 MB. No images, scripts or style sheets.
+- **Wi-Fi and browser** (`main/net.c`, `main/app_net.c`, `apps/Browser.c`): the radio starts
+  only when the Network panel is opened or a network is saved. The browser is a loadable program
+  (the desktop icon starts `/disk/Apps/Browser.elf`); it fetches through the program interface's
+  `fetch` (HTTP and HTTPS, any method, redirects followed), and lays out HTML as text: headings,
+  lists, links, preformatted text and simple search forms, pages up to 2 MB. No images, scripts or
+  style sheets yet. Its window uses the interface's resizable frame, menu bar, input box and
+  clipboard (program interface version 6).
 - **Serial channel** (`main/serial.c`, `tools/bv.py`): a command line on the COM port (USB on the P4, 2 Mbaud on the S3)
   for framebuffer dumps (a PNG in 0.4 s), key and mouse injection, benchmarks and file upload.
   This is how the agent saw and tested the screen.

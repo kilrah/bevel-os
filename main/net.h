@@ -2,6 +2,7 @@
 #pragma once
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
 
 enum { NET_OFF = 0, NET_IDLE, NET_CONNECTING, NET_CONNECTED, NET_FAILED };
 typedef struct {
@@ -20,10 +21,20 @@ int  net_scan(net_ap_t *out, int max);                 // blocks about 2 s; call
 void net_connect(const char *ssid, const char *password, bool save);
 void net_disconnect(bool forget);
 
-// GET a URL into a PSRAM buffer (NUL-terminated; caller frees). Follows redirects. Returns the HTTP
-// status, or a negative value: -1 no network, -2 connection failed, -3 too large, -4 cancelled, -5 no memory.
-int net_fetch(const char *url, char **body, int *len, char *ctype, int ctype_n, char *final_url, int final_n,
-              int max_bytes, volatile bool *cancel, volatile int *progress);
+// An HTTP(S) request (net.c). Follows redirects; waits for the whole answer. The answer's body and
+// headers come from grow (realloc-like: old block, bytes to keep, new size; NULL: the system's PSRAM
+// heap) and are released with release (NULL: free). status is the HTTP status, or a negative value:
+// -1 no network, -2 connection failed, -3 too large, -4 cancelled, -5 no memory.
+typedef struct {
+    const char *method, *url, *headers;     // headers: "Name: value\r\n"..., or NULL
+    const void *body; int body_len;
+    int max_bytes, timeout_ms;              // 0: 4 MB, 12 s
+    volatile int *cancel, *progress;
+    void *(*grow)(void *old, size_t keep, size_t size);
+    void (*release)(void *p);
+} net_req_t;
+typedef struct { int status; char *body; int len; char *headers; char type[96]; char url[512]; } net_resp_t;
+int net_request(const net_req_t *r, net_resp_t *out);
 const char *net_error_text(int code);
 
 // Remote screen (remote.c): a web page on port 80 that shows the screen and takes mouse and keyboard.

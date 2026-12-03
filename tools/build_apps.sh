@@ -36,6 +36,7 @@ for src in apps/*.c; do
   # the music player decodes MP3 (third_party/minimp3), which wants speed more than size
   case "$name" in
     Player) FLAGS="-O2 -Ithird_party/minimp3 -Wno-format-truncation" ;;
+    Browser) FLAGS="-Wno-format-truncation" ;;
     *) FLAGS="" ;;
   esac
   $CC $ARCH -Os $FLAGS -Wall -fPIC -shared -nostartfiles -nostdlib -e bevel_entry $DEFINES \

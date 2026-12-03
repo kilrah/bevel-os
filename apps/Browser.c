@@ -1,0 +1,1339 @@
+// Browser: a small early-90s style web browser, as a program. HTTP and HTTPS, HTML as text: headings,
+// lists, links, preformatted text, rules and simple search forms. No scripts, no style sheets.
+//
+// The window is drawn on the ordinary canvas, so it runs on both boards: a toolbar (Back, Forward,
+// Reload/Stop, Home and the address), the page with its scroll bar, and a status line. Pages are
+// fetched by the program's second thread, which waits for one address at a time.
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#include <ctype.h>
+#include "bevel.h"
+#include "app_font.h"
+
+static const bevel_api_t *os;
+
+#define MAX_PAGE (2 * 1024 * 1024)
+#define URL_MAX 512
+#define HIST_MAX 24
+#define MARGIN 8
+#define TOOL_H 30
+#define STATUS_H 20
+#define SB_W 16
+
+// colours (RGB222)
+#define K_WHITE BV_RGB(3, 3, 3)
+#define K_BLACK BV_RGB(0, 0, 0)
+#define K_FACE BV_RGB(2, 2, 2)
+#define K_DK BV_RGB(1, 1, 1)
+#define K_BLUE BV_RGB(0, 0, 3)
+#define K_NAVY BV_RGB(0, 0, 2)
+
+// box styles
+#define ST_BOLD 1
+#define ST_MONO 2
+#define ST_BIG  4
+#define ST_LINK 8
+#define ST_DIM  16
+#define ST_HR   32
+#define ST_FIELD 64
+
+typedef struct { int32_t y; int16_t x, w; uint8_t h, style; int16_t link; uint32_t off; uint16_t len; } box_t;
+
+static int W, H;                    // the canvas
+static char url[URL_MAX];
+static char title[96];
+static char *src; static int src_len; static int plain;
+static char *text; static int text_len, text_cap;
+static box_t *boxes; static int nbox, box_cap;
+static char **links; static int nlinks, link_cap;
+static int doc_h, scroll, focus_link = -1, laid_w;
+static char *hist[HIST_MAX]; static int hpos, hlen;
+static int loading;
+static int dirty = 1;
+static char status_text[URL_MAX];
+
+static void go(const char *url, int push);
+
+static void scpy(char *d, const char *s, int n) { if (n <= 0) return; int i = 0; for (; s[i] && i < n - 1; i++) d[i] = s[i]; d[i] = 0; }
+static void scat(char *d, const char *s, int n) { int l = strlen(d); scpy(d + l, s, n - l); }
+static char *sdup(const char *s) { char *d = malloc(strlen(s) + 1); if (d) strcpy(d, s); return d; }
+static void *grow(void *old, int keep, int size) { void *p = realloc(old, size); (void)keep; return p; }
+
+// ================================================================ text pool, boxes, links
+
+static int pool_add(const char *s, int n)
+{
+    if (text_len + n + 1 > text_cap) {
+        int nc = text_cap ? text_cap * 2 : 16384;
+        while (nc < text_len + n + 1) nc *= 2;
+        char *nt = grow(text, text_len, nc);
+        if (!nt) return -1;
+        text = nt; text_cap = nc;
+    }
+    int off = text_len;
+    memcpy(text + off, s, n);
+    text[off + n] = 0;          // each word is a string of its own, for os->text
+    text_len += n + 1;
+    return off;
+}
+
+static box_t *box_add(void)
+{
+    if (nbox == box_cap) {
+        int nc = box_cap ? box_cap * 2 : 1024;
+        if (nc > 60000) return NULL;
+        box_t *nb = grow(boxes, nbox * sizeof(box_t), nc * sizeof(box_t));
+        if (!nb) return NULL;
+        boxes = nb; box_cap = nc;
+    }
+    box_t *x = &boxes[nbox++];
+    memset(x, 0, sizeof(*x));
+    x->link = -1;
+    return x;
+}
+
+static int link_add(const char *u)
+{
+    if (nlinks >= 4000) return -1;
+    if (nlinks == link_cap) {
+        int nc = link_cap ? link_cap * 2 : 128;
+        char **nl = grow(links, nlinks * sizeof(char *), nc * sizeof(char *));
+        if (!nl) return -1;
+        links = nl; link_cap = nc;
+    }
+    char *c = sdup(u);
+    if (!c) return -1;
+    links[nlinks] = c;
+    return nlinks++;
+}
+
+static void page_free_layout(void)
+{
+    for (int i = 0; i < nlinks; i++) free(links[i]);
+    nlinks = 0; nbox = 0; text_len = 0; doc_h = 0;
+}
+
+// ================================================================ URLs
+
+static void url_resolve(const char *base, const char *href, char *out, int n)
+{
+    while (*href == ' ') href++;
+    if (!strncasecmp(href, "http://", 7) || !strncasecmp(href, "https://", 8) || !strncasecmp(href, "file:", 5) ||
+        !strncasecmp(href, "about:", 6)) { scpy(out, href, n); goto strip; }
+    if (strchr(href, ':') && strchr(href, ':') < href + 12 && !strchr(href, '/')) { out[0] = 0; return; } // mailto:, javascript:, tel:
+    {
+        const char *p = strstr(base, "://");
+        const char *host = p ? p + 3 : base;
+        const char *path = strchr(host, '/');
+        int scheme_len = p ? (int)(p - base) + 1 : 0;
+        int origin_len = path ? (int)(path - base) : (int)strlen(base);
+        if (href[0] == '/' && href[1] == '/') snprintf(out, n, "%.*s%s", scheme_len, base, href);
+        else if (href[0] == '/') snprintf(out, n, "%.*s%s", origin_len, base, href);
+        else if (href[0] == '#') { out[0] = 0; return; }
+        else {
+            // relative to the directory of the base (ignoring its query)
+            char dir[URL_MAX];
+            scpy(dir, base, sizeof(dir));
+            for (char *q = dir + origin_len; *q; q++) if (*q == '?' || *q == '#') { *q = 0; break; }
+            if (href[0] == '?') snprintf(out, n, "%s%s", dir, href);
+            else {
+                char *slash = strrchr(dir + origin_len, '/');
+                if (slash) slash[1] = 0; else scat(dir, "/", sizeof(dir));
+                snprintf(out, n, "%s%s", dir, href);
+            }
+        }
+    }
+strip:
+    { char *h = strchr(out, '#'); if (h) *h = 0; }
+    // collapse /./ and /dir/../ in the path
+    char *p = strstr(out, "://");
+    char *path = p ? strchr(p + 3, '/') : NULL;
+    if (path) {
+        char *q = strchr(path, '?');
+        char tail[URL_MAX] = "";
+        if (q) { scpy(tail, q, sizeof(tail)); *q = 0; }
+        char *r;
+        while ((r = strstr(path, "/./")) != NULL) memmove(r, r + 2, strlen(r + 2) + 1);
+        while ((r = strstr(path, "/../")) != NULL) {
+            char *prev = r;
+            while (prev > path && *--prev != '/') { }
+            memmove(prev, r + 3, strlen(r + 3) + 1);
+        }
+        scat(out, tail, n);
+    }
+    // spaces are not allowed in a request line
+    for (char *c = out; *c; c++) if (*c == ' ') *c = '+';
+}
+
+static void url_encode(const char *in, char *out, int n)
+{
+    int o = 0;
+    for (; *in && o < n - 4; in++) {
+        unsigned char c = *in;
+        if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') out[o++] = c;
+        else if (c == ' ') out[o++] = '+';
+        else o += snprintf(out + o, 4, "%%%02X", c);
+    }
+    out[o] = 0;
+}
+
+// ================================================================ text widths
+
+static int font_of(uint8_t st) { return (st & ST_MONO) ? BV_FONT_MONO : (st & (ST_BOLD | ST_BIG)) ? BV_FONT_BOLD : BV_FONT_UI; }
+static int style_h(uint8_t st) { return (st & ST_BIG) ? 28 : (st & ST_MONO) ? 16 : 15; }
+
+// the UI font doubled, for big headings
+static int big_w(const char *s)
+{
+    int w = 0;
+    for (; *s; s++) { int g = app_font_index[(unsigned char)*s]; w += app_font_adv[g == 255 ? app_font_index['?'] : g] * 2; }
+    return w;
+}
+static void big_text(int x, int y, const char *s, int col)
+{
+    for (; *s; s++) {
+        int g = app_font_index[(unsigned char)*s];
+        if (g == 255) g = app_font_index['?'];
+        for (int r = 0; r < APP_FONT_H; r++) {
+            uint16_t bits = app_font_rows[g][r];
+            bits |= bits >> 1;      // a bolder stroke
+            for (int k = 0; bits; k++, bits <<= 1) if (bits & 0x8000) os->fill(x + k * 2, y + r * 2, 2, 2, col);
+        }
+        x += app_font_adv[g] * 2;
+    }
+}
+
+static int text_w(const char *s, uint8_t st) { return (st & ST_BIG) ? big_w(s) : os->text_width(s, font_of(st)); }
+
+// ================================================================ HTML to boxes
+
+typedef struct {
+    int width, x, y, line_h, line_first;
+    int indent;
+    int link;
+    int pre, space, in_title, gap_done;
+    int bold, mono, big, dim;
+    int list_depth, list_num[8];
+    char word[200]; int wlen;
+    char form_action[URL_MAX], form_hidden[256];
+    int skip_form;
+} lay_t;
+
+static void lay_newline(lay_t *L, int force)
+{
+    if (L->x == L->indent && !force) return;
+    int h = L->line_h ? L->line_h : 15;
+    // boxes shorter than the line sit on its bottom edge
+    for (int i = L->line_first; i < nbox; i++) boxes[i].y = L->y + (h - boxes[i].h);
+    L->y += h;
+    L->x = L->indent;
+    L->line_h = 0;
+    L->line_first = nbox;
+    L->space = 0;
+}
+
+static void lay_block(lay_t *L, int gap)
+{
+    lay_newline(L, 0);
+    if (gap && !L->gap_done && L->y > MARGIN) { L->y += gap; L->gap_done = 1; }
+}
+
+static void lay_box(lay_t *L, const char *s, int n, uint8_t st, int forced_w)
+{
+    int off = n ? pool_add(s, n) : pool_add("", 0);
+    if (off < 0) return;
+    int w = forced_w ? forced_w : text_w(text + off, st);
+    int sp = L->space && L->x > L->indent ? text_w(" ", st) : 0;
+    if (L->x + sp + w > L->width && L->x > L->indent && !L->pre) { lay_newline(L, 0); sp = 0; }
+    box_t *x = box_add();
+    if (!x) return;
+    x->x = L->x + sp; x->w = w; x->h = style_h(st); x->style = st; x->link = L->link;
+    x->off = off; x->len = n;
+    if (x->h > L->line_h) L->line_h = x->h;
+    L->x += sp + w;
+    L->space = 0;
+    L->gap_done = 0;
+}
+
+static uint8_t cur_style(lay_t *L)
+{
+    return (L->bold ? ST_BOLD : 0) | (L->mono || L->pre ? ST_MONO : 0) | (L->big ? ST_BIG : 0) | (L->link >= 0 ? ST_LINK : 0) |
+           (L->dim ? ST_DIM : 0);
+}
+
+static void lay_flush_word(lay_t *L)
+{
+    if (!L->wlen) return;
+    if (L->in_title) {
+        int tl = strlen(title);
+        if (tl && tl < (int)sizeof(title) - 2) title[tl++] = ' ';
+        for (int i = 0; i < L->wlen && tl < (int)sizeof(title) - 1; i++) title[tl++] = L->word[i];
+        title[tl] = 0;
+    } else {
+        lay_box(L, L->word, L->wlen, cur_style(L), 0);
+    }
+    L->wlen = 0;
+}
+
+static void lay_char(lay_t *L, char c)
+{
+    if (L->pre) {
+        if (c == '\n') { lay_flush_word(L); lay_newline(L, 1); return; }
+        if (c == '\t') c = ' ';
+        if (L->wlen == sizeof(L->word)) lay_flush_word(L);
+        L->word[L->wlen++] = c;
+        return;
+    }
+    if (c == ' ' || c == '\n' || c == '\t' || c == '\r') { lay_flush_word(L); L->space = 1; return; }
+    if (L->wlen == sizeof(L->word)) lay_flush_word(L);   // very long "word": break it
+    L->word[L->wlen++] = c;
+}
+
+// One Unicode code point to what the ASCII fonts can show.
+static void lay_codepoint(lay_t *L, unsigned cp)
+{
+    if (cp < 0x80) { lay_char(L, cp < 32 && cp != '\n' && cp != '\t' ? ' ' : (char)cp); return; }
+    static const char *lat = "AAAAAAACEEEEIIIIDNOOOOOxOUUUUYTsaaaaaaaceeeeiiiidnooooo/ouuuuyty";
+    if (cp == 0xA0) { lay_char(L, ' '); return; }
+    if (cp >= 0xC0 && cp <= 0xFF) { lay_char(L, lat[cp - 0xC0]); return; }
+    // Latin Extended-A letters fold to their base letter
+    if (cp >= 0x100 && cp <= 0x17F) {
+        static const char *exta = "AaAaAaCcCcCcCcDdDdEeEeEeEeEeGgGgGgGgHhHhIiIiIiIiIiJjJjKkkLlLlLlLlLlNnNnNnnNnOoOoOoOoRrRrRrSsSsSsSsTtTtTtUuUuUuUuUuUuWwYyYZzZzZzs";
+        if (cp - 0x100 < strlen(exta)) lay_char(L, exta[cp - 0x100]); else lay_char(L, '?');
+        return;
+    }
+    switch (cp) {
+    case 0x2018: case 0x2019: case 0x201A: case 0x2032: lay_char(L, '\''); return;
+    case 0x201C: case 0x201D: case 0x201E: case 0x2033: lay_char(L, '"'); return;
+    case 0x2010: case 0x2011: case 0x2012: case 0x2013: case 0x2014: case 0x2015: case 0x2212: lay_char(L, '-'); return;
+    case 0x2026: lay_char(L, '.'); lay_char(L, '.'); lay_char(L, '.'); return;
+    case 0x2022: case 0xB7: case 0x25CF: case 0x25AA: lay_char(L, '*'); return;
+    case 0xA9: lay_char(L, '('); lay_char(L, 'c'); lay_char(L, ')'); return;
+    case 0xAB: lay_char(L, '<'); lay_char(L, '<'); return;
+    case 0xBB: lay_char(L, '>'); lay_char(L, '>'); return;
+    case 0x2192: lay_char(L, '-'); lay_char(L, '>'); return;
+    case 0x2190: lay_char(L, '<'); lay_char(L, '-'); return;
+    case 0x20AC: lay_char(L, 'E'); lay_char(L, 'U'); lay_char(L, 'R'); return;
+    case 0xB0: lay_char(L, 'o'); return;
+    case 0x200B: case 0x200C: case 0x200D: case 0xFEFF: case 0xAD: return;
+    case 0x2002: case 0x2003: case 0x2009: case 0x202F: lay_char(L, ' '); return;
+    }
+    if (cp >= 0x80 && cp < 0xC0) return;
+    lay_char(L, '?');
+}
+
+static const struct { const char *name; unsigned cp; } s_ent[] = {
+    {"amp", '&'}, {"lt", '<'}, {"gt", '>'}, {"quot", '"'}, {"apos", '\''}, {"nbsp", 0xA0}, {"copy", 0xA9}, {"mdash", 0x2014},
+    {"ndash", 0x2013}, {"hellip", 0x2026}, {"lsquo", 0x2018}, {"rsquo", 0x2019}, {"ldquo", 0x201C}, {"rdquo", 0x201D},
+    {"bull", 0x2022}, {"middot", 0xB7}, {"laquo", 0xAB}, {"raquo", 0xBB}, {"rarr", 0x2192}, {"larr", 0x2190}, {"euro", 0x20AC},
+    {"deg", 0xB0}, {"reg", 'R'}, {"trade", 'T'}, {"times", 'x'}, {"shy", 0xAD}, {"ensp", ' '}, {"emsp", ' '}, {"thinsp", ' '},
+};
+
+// Decode text (entities, UTF-8) from s[0..n) into the layout.
+static void lay_text(lay_t *L, const char *s, int n)
+{
+    for (int i = 0; i < n;) {
+        unsigned char c = s[i];
+        if (c == '&') {
+            int j = i + 1;
+            unsigned cp = 0;
+            int ok = 0;
+            if (j < n && s[j] == '#') {
+                j++;
+                if (j < n && (s[j] == 'x' || s[j] == 'X')) { j++; while (j < n && isxdigit((unsigned char)s[j]) && j - i < 10) { cp = cp * 16 + (isdigit((unsigned char)s[j]) ? s[j] - '0' : (tolower((unsigned char)s[j]) - 'a' + 10)); j++; ok = 1; } }
+                else while (j < n && isdigit((unsigned char)s[j]) && j - i < 10) { cp = cp * 10 + (s[j] - '0'); j++; ok = 1; }
+            } else {
+                int k = j;
+                while (k < n && isalnum((unsigned char)s[k]) && k - j < 10) k++;
+                for (int e = 0; e < (int)(sizeof(s_ent) / sizeof(s_ent[0])); e++) {
+                    if ((int)strlen(s_ent[e].name) == k - j && !strncmp(s + j, s_ent[e].name, k - j)) { cp = s_ent[e].cp; ok = 1; break; }
+                }
+                j = k;
+            }
+            if (ok) { if (j < n && s[j] == ';') j++; lay_codepoint(L, cp); i = j; continue; }
+            lay_char(L, '&'); i++;
+            continue;
+        }
+        if (c < 0x80) { lay_codepoint(L, c); i++; continue; }
+        // UTF-8
+        unsigned cp = 0xFFFD;
+        int len = 1;
+        if ((c & 0xE0) == 0xC0 && i + 1 < n) { cp = (c & 0x1F) << 6 | (s[i + 1] & 0x3F); len = 2; }
+        else if ((c & 0xF0) == 0xE0 && i + 2 < n) { cp = (c & 0x0F) << 12 | (s[i + 1] & 0x3F) << 6 | (s[i + 2] & 0x3F); len = 3; }
+        else if ((c & 0xF8) == 0xF0 && i + 3 < n) { cp = 0x1F000; len = 4; }
+        else cp = c;    // stray Latin-1 byte
+        if (len == 4) { i += 4; continue; }   // emoji and the like: drop
+        lay_codepoint(L, cp);
+        i += len;
+    }
+}
+
+// Find attribute 'name' in the tag text; copies its value (&amp; decoded).
+static int get_attr(const char *tag, int n, const char *name, char *out, int out_n)
+{
+    int nl = strlen(name);
+    for (int i = 0; i + nl < n; i++) {
+        if (!isspace((unsigned char)tag[i])) continue;
+        if (strncasecmp(tag + i + 1, name, nl)) continue;
+        int j = i + 1 + nl;
+        while (j < n && isspace((unsigned char)tag[j])) j++;
+        if (j >= n || tag[j] != '=') continue;
+        j++;
+        while (j < n && isspace((unsigned char)tag[j])) j++;
+        char q = 0;
+        if (j < n && (tag[j] == '"' || tag[j] == '\'')) q = tag[j++];
+        int o = 0;
+        while (j < n && o < out_n - 1 && (q ? tag[j] != q : (!isspace((unsigned char)tag[j]) && tag[j] != '>'))) {
+            if (tag[j] == '&' && !strncmp(tag + j, "&amp;", 5)) { out[o++] = '&'; j += 5; continue; }
+            if (tag[j] != '\n' && tag[j] != '\r' && tag[j] != '\t') out[o++] = tag[j];
+            j++;
+        }
+        out[o] = 0;
+        return 1;
+    }
+    out[0] = 0;
+    return 0;
+}
+
+static int tag_is(const char *name, int n, const char *want) { return (int)strlen(want) == n && !strncasecmp(name, want, n); }
+static int tag_in(const char *name, int n, const char *list)
+{
+    for (const char *p = list; *p;) {
+        const char *q = strchr(p, ' ');
+        int l = q ? (int)(q - p) : (int)strlen(p);
+        if (l == n && !strncasecmp(p, name, n)) return 1;
+        if (!q) break;
+        p = q + 1;
+    }
+    return 0;
+}
+
+static void lay_tag(lay_t *L, const char *tag, int n, int closing)
+{
+    int nl = 0;
+    while (nl < n && (isalnum((unsigned char)tag[nl]))) nl++;
+    if (!nl) return;
+    char val[URL_MAX], u[URL_MAX];
+
+    if (tag_is(tag, nl, "title")) { lay_flush_word(L); L->in_title = !closing; return; }
+    if (tag_is(tag, nl, "br")) { lay_flush_word(L); lay_newline(L, 1); return; }
+    if (tag_is(tag, nl, "hr")) {
+        lay_flush_word(L); lay_block(L, 4);
+        box_t *x = box_add();
+        if (x) { x->x = L->indent; x->w = L->width - L->indent; x->h = 8; x->style = ST_HR; x->y = L->y; }
+        L->line_h = 8; L->x = L->indent + 1; lay_newline(L, 0);
+        return;
+    }
+    if (tag_in(tag, nl, "h1 h2")) { lay_flush_word(L); lay_block(L, 10); L->big += closing ? -1 : 1; if (L->big < 0) L->big = 0; if (closing) lay_block(L, 6); return; }
+    if (tag_in(tag, nl, "h3 h4 h5 h6")) { lay_flush_word(L); lay_block(L, 8); L->bold += closing ? -1 : 1; if (L->bold < 0) L->bold = 0; if (closing) lay_block(L, 4); return; }
+    if (tag_in(tag, nl, "p div section article header footer nav main aside figure figcaption address center table dl fieldset details summary")) {
+        lay_flush_word(L); lay_block(L, tag_is(tag, nl, "p") || tag_is(tag, nl, "table") ? 7 : 0); return;
+    }
+    if (tag_in(tag, nl, "tr dt caption")) { lay_flush_word(L); lay_block(L, 0); return; }
+    if (tag_in(tag, nl, "td th dd")) {
+        lay_flush_word(L);
+        if (!closing && L->x > L->indent) { L->space = 1; lay_box(L, " ", 1, 0, 12); }
+        if (tag_is(tag, nl, "th")) { L->bold += closing ? -1 : 1; if (L->bold < 0) L->bold = 0; }
+        return;
+    }
+    if (tag_in(tag, nl, "b strong")) { lay_flush_word(L); L->bold += closing ? -1 : 1; if (L->bold < 0) L->bold = 0; return; }
+    if (tag_in(tag, nl, "code tt kbd samp")) { lay_flush_word(L); L->mono += closing ? -1 : 1; if (L->mono < 0) L->mono = 0; return; }
+    if (tag_is(tag, nl, "pre")) { lay_flush_word(L); lay_block(L, 6); L->pre = !closing; return; }
+    if (tag_is(tag, nl, "blockquote")) { lay_flush_word(L); lay_block(L, 6); L->indent += closing ? -20 : 20; if (L->indent < MARGIN) L->indent = MARGIN; L->x = L->indent; return; }
+    if (tag_in(tag, nl, "ul ol")) {
+        lay_flush_word(L); lay_block(L, L->list_depth ? 0 : 6);
+        if (!closing) {
+            if (L->list_depth < 8) L->list_num[L->list_depth] = tag_is(tag, nl, "ol") ? 1 : 0;
+            L->list_depth++; L->indent += 18;
+        } else if (L->list_depth > 0) { L->list_depth--; L->indent -= 18; }
+        if (L->indent < MARGIN) L->indent = MARGIN;
+        L->x = L->indent;
+        return;
+    }
+    if (tag_is(tag, nl, "li")) {
+        lay_flush_word(L);
+        if (closing) return;
+        lay_block(L, 0);
+        char bullet[8] = "*";
+        int d = L->list_depth > 0 && L->list_depth <= 8 ? L->list_depth - 1 : -1;
+        if (d >= 0 && L->list_num[d]) snprintf(bullet, sizeof(bullet), "%d.", L->list_num[d]++);
+        int save = L->indent;
+        L->x = L->indent - 16 < MARGIN ? MARGIN : L->indent - 16;
+        int lk = L->link; L->link = -1;
+        lay_box(L, bullet, strlen(bullet), 0, 0);
+        L->link = lk;
+        L->x = save;
+        return;
+    }
+    if (tag_is(tag, nl, "a")) {
+        lay_flush_word(L);
+        if (closing) { L->link = -1; return; }
+        L->link = -1;
+        if (get_attr(tag, n, "href", val, sizeof(val)) && val[0]) {
+            url_resolve(url, val, u, sizeof(u));
+            if (u[0]) L->link = link_add(u);
+        }
+        return;
+    }
+    if (tag_is(tag, nl, "img")) {
+        lay_flush_word(L);
+        if (closing) return;
+        char alt[80];
+        get_attr(tag, n, "alt", alt, sizeof(alt));
+        if (!alt[0]) { if (L->link < 0) return; strcpy(alt, "image"); }
+        L->dim++;
+        lay_char(L, '[');
+        lay_text(L, alt, strlen(alt));
+        lay_char(L, ']');
+        lay_flush_word(L);
+        L->dim--;
+        L->space = 1;
+        return;
+    }
+    if (tag_is(tag, nl, "form")) {
+        lay_flush_word(L); lay_block(L, 4);
+        L->form_action[0] = 0; L->form_hidden[0] = 0; L->skip_form = 0;
+        if (!closing) {
+            get_attr(tag, n, "action", val, sizeof(val));
+            url_resolve(url, val[0] ? val : url, L->form_action, sizeof(L->form_action));
+            char *q = strchr(L->form_action, '?');
+            if (q) *q = 0;
+            char method[12];
+            get_attr(tag, n, "method", method, sizeof(method));
+            L->skip_form = !strcasecmp(method, "post");
+        }
+        return;
+    }
+    if (tag_is(tag, nl, "input") && !closing && L->form_action[0] && !L->skip_form) {
+        char type[16], name[64];
+        get_attr(tag, n, "type", type, sizeof(type));
+        get_attr(tag, n, "name", name, sizeof(name));
+        if (!strcasecmp(type, "hidden")) {
+            char v[96], ev[128], en[96];
+            get_attr(tag, n, "value", v, sizeof(v));
+            url_encode(name, en, sizeof(en));
+            url_encode(v, ev, sizeof(ev));
+            if (name[0] && strlen(L->form_hidden) + strlen(en) + strlen(ev) + 3 < sizeof(L->form_hidden)) {
+                scat(L->form_hidden, en, sizeof(L->form_hidden));
+                scat(L->form_hidden, "=", sizeof(L->form_hidden));
+                scat(L->form_hidden, ev, sizeof(L->form_hidden));
+                scat(L->form_hidden, "&", sizeof(L->form_hidden));
+            }
+        } else if (name[0] && (!type[0] || !strcasecmp(type, "text") || !strcasecmp(type, "search"))) {
+            // a text box: activating it asks for the text and submits the form
+            lay_flush_word(L);
+            char en[96];
+            url_encode(name, en, sizeof(en));
+            snprintf(u, sizeof(u), "form:%s?%s%s=", L->form_action, L->form_hidden, en);
+            int lk = L->link;
+            L->link = link_add(u);
+            L->space = 1;
+            lay_box(L, " Type here and press Enter ", 27, ST_FIELD, 180);
+            L->link = lk;
+            L->space = 1;
+        }
+        return;
+    }
+}
+
+static void page_layout(int width)
+{
+    page_free_layout();
+    title[0] = 0;
+    laid_w = width;
+    lay_t *L = calloc(1, sizeof(lay_t));
+    if (!L) return;
+    L->width = width - MARGIN; L->indent = MARGIN; L->x = MARGIN; L->y = MARGIN; L->link = -1;
+    const char *s = src;
+    int n = s ? src_len : 0;
+    if (plain) {
+        L->pre = 1;
+        for (int i = 0; i < n; i++) lay_codepoint(L, (unsigned char)s[i] < 0x80 ? (unsigned char)s[i] : '?');
+    } else {
+        int i = 0;
+        const char *skip_until = NULL;      // inside <script>, <style>, ...
+        while (i < n) {
+            if (s[i] != '<') {
+                int j = i;
+                while (j < n && s[j] != '<') j++;
+                if (!skip_until) lay_text(L, s + i, j - i);
+                i = j;
+                continue;
+            }
+            if (i + 3 < n && !strncmp(s + i, "<!--", 4)) {
+                const char *e = strstr(s + i + 4, "-->");
+                i = e ? (int)(e - s) + 3 : n;
+                continue;
+            }
+            int j = i + 1;
+            int closing = j < n && s[j] == '/';
+            if (closing) j++;
+            if (j >= n || !(isalpha((unsigned char)s[j]) || s[j] == '!' || s[j] == '?')) { if (!skip_until) lay_char(L, '<'); i++; continue; }
+            int k = j;
+            char q = 0;
+            while (k < n && (q || s[k] != '>')) {
+                if (q) { if (s[k] == q) q = 0; }
+                else if (s[k] == '"' || s[k] == '\'') q = s[k];
+                k++;
+                if (k - j > 4000) break;
+            }
+            int nl = 0;
+            while (j + nl < k && isalnum((unsigned char)s[j + nl])) nl++;
+            if (skip_until) {
+                if (closing && tag_is(s + j, nl, skip_until)) skip_until = NULL;
+            } else if (!closing && tag_in(s + j, nl, "script style svg select template iframe noscript object canvas video audio")) {
+                static const char *const names[] = {"script", "style", "svg", "select", "template", "iframe", "noscript", "object", "canvas", "video", "audio"};
+                for (int t = 0; t < 11; t++) if (tag_is(s + j, nl, names[t])) skip_until = names[t];
+                if (k > j && s[k - 1] == '/') skip_until = NULL;   // self-closed
+            } else {
+                lay_tag(L, s + j, k - j, closing);
+            }
+            i = k < n ? k + 1 : n;
+        }
+    }
+    lay_flush_word(L);
+    lay_newline(L, 0);
+    doc_h = L->y + MARGIN;
+    free(L);
+}
+
+// ================================================================ the window's parts
+
+// the page's area, inside its sunken frame; the scroll bar is at its right
+static int view_x(void) { return 4; }
+static int view_y(void) { return TOOL_H + 2; }
+static int view_w(void) { return W - 8 - SB_W; }
+static int view_h(void) { return H - TOOL_H - STATUS_H - 4; }
+
+static void clamp_scroll(void)
+{
+    int max = doc_h - view_h();
+    if (scroll > max) scroll = max;
+    if (scroll < 0) scroll = 0;
+}
+
+static int first_box_at(int y)
+{
+    int lo = 0, hi = nbox;
+    while (lo < hi) {
+        int mid = (lo + hi) / 2;
+        if (boxes[mid].y + 28 < y) lo = mid + 1; else hi = mid;
+    }
+    return lo;
+}
+
+// --- the address field: a line of text with a caret; all of it selected when it gets the focus
+
+enum { F_VIEW, F_URL };
+static int focus = F_VIEW;
+static char field[URL_MAX];
+static int caret, field_off, field_all;
+
+static int fx(void) { return 218; }
+static int fw(void) { return W - 218 - 6; }
+
+static int ui_w(const char *s, int n)      // UI font width of s[0..n)
+{
+    int w = 0;
+    for (int i = 0; i < n && s[i]; i++) {
+        int g = app_font_index[(unsigned char)s[i]];
+        w += app_font_adv[g == 255 ? app_font_index['?'] : g];
+    }
+    return w;
+}
+
+static void field_set(const char *s) { scpy(field, s, sizeof(field)); caret = strlen(field); field_off = 0; field_all = 0; }
+
+static void field_focus(int select_all)
+{
+    focus = F_URL;
+    field_all = select_all;
+    caret = strlen(field);
+    dirty = 1;
+}
+
+static void field_insert(const char *s, int n)
+{
+    if (field_all) { field[0] = 0; caret = 0; field_all = 0; }
+    int len = strlen(field);
+    if (len + n >= URL_MAX) n = URL_MAX - 1 - len;
+    if (n <= 0) return;
+    memmove(field + caret + n, field + caret, len - caret + 1);
+    memcpy(field + caret, s, n);
+    caret += n;
+}
+
+static void draw_field(void)
+{
+    int x = fx(), y = 5, w = fw(), h = 20;
+    os->fill(x, y, w, h, K_WHITE);
+    os->bevel(x, y, w, h, 0);
+    // keep the caret in view
+    int room = w - 8;
+    if (caret < field_off) field_off = caret;
+    while (field_off < caret && ui_w(field + field_off, caret - field_off) > room) field_off++;
+    char vis[URL_MAX];
+    int n = 0;
+    for (int i = field_off; field[i] && ui_w(field + field_off, i - field_off + 1) <= room; i++) vis[n++] = field[i];
+    vis[n] = 0;
+    int tx = x + 4, ty = y + 4;
+    if (focus == F_URL && field_all && n) {
+        os->fill(tx - 1, y + 3, ui_w(vis, n) + 2, h - 6, K_NAVY);
+        os->text(tx, ty, vis, BV_FONT_UI, K_WHITE);
+    } else {
+        os->text(tx, ty, vis, BV_FONT_UI, K_BLACK);
+    }
+    if (focus == F_URL && !field_all) {
+        int cx = tx + ui_w(field + field_off, caret - field_off);
+        os->fill(cx, y + 3, 1, h - 6, K_BLACK);
+    }
+}
+
+// --- buttons
+
+typedef struct { int x, w; const char *label; } btn_t;
+enum { B_BACK, B_FWD, B_RELOAD, B_HOME, NBTN };
+static const btn_t btns[NBTN] = {{4, 48, "Back"}, {54, 56, "Forward"}, {112, 50, "Reload"}, {164, 46, "Home"}};
+static int pressed = -1;
+
+static int btn_enabled(int i) { return i == B_BACK ? hpos > 0 : i == B_FWD ? hpos < hlen - 1 : 1; }
+
+static void draw_button(int i)
+{
+    const btn_t *b = &btns[i];
+    int y = 3, h = 24, down = pressed == i;
+    os->fill(b->x, y, b->w, h, K_FACE);
+    os->bevel(b->x, y, b->w, h, !down);
+    const char *label = i == B_RELOAD && loading ? "Stop" : b->label;
+    int tw = os->text_width(label, BV_FONT_UI);
+    int tx = b->x + (b->w - tw) / 2 + down, ty = y + 6 + down;
+    if (btn_enabled(i)) os->text(tx, ty, label, BV_FONT_UI, K_BLACK);
+    else { os->text(tx + 1, ty + 1, label, BV_FONT_UI, K_WHITE); os->text(tx, ty, label, BV_FONT_UI, K_DK); }
+}
+
+// --- the scroll bar
+
+static int sb_x(void) { return W - 4 - SB_W; }
+static void sb_thumb(int *ty, int *th)
+{
+    int track = view_h() - 2 * SB_W;
+    if (doc_h <= view_h()) { *ty = view_y() + SB_W; *th = track; return; }
+    *th = track * view_h() / doc_h;
+    if (*th < 12) *th = 12;
+    *ty = view_y() + SB_W + (track - *th) * scroll / (doc_h - view_h());
+}
+
+static void arrow(int cx, int cy, int up, int col)
+{
+    for (int i = 0; i < 4; i++) os->fill(cx - i, up ? cy - 2 + i : cy + 1 - i, 2 * i + 1, 1, col);
+}
+
+static void draw_scrollbar(void)
+{
+    int x = sb_x(), y = view_y(), h = view_h();
+    os->fill(x, y, SB_W, h, BV_RGB(3, 3, 3));
+    for (int yy = y; yy < y + h; yy += 2) os->fill(x + (yy & 2 ? 1 : 0), yy, SB_W, 1, BV_RGB(2, 2, 2));
+    os->fill(x, y, SB_W, SB_W, K_FACE); os->bevel(x, y, SB_W, SB_W, 1);
+    os->fill(x, y + h - SB_W, SB_W, SB_W, K_FACE); os->bevel(x, y + h - SB_W, SB_W, SB_W, 1);
+    int can = doc_h > view_h();
+    arrow(x + SB_W / 2, y + SB_W / 2, 1, can ? K_BLACK : K_DK);
+    arrow(x + SB_W / 2, y + h - SB_W / 2, 0, can ? K_BLACK : K_DK);
+    if (can) {
+        int ty, th;
+        sb_thumb(&ty, &th);
+        os->fill(x, ty, SB_W, th, K_FACE);
+        os->bevel(x, ty, SB_W, th, 1);
+    }
+}
+
+// ================================================================ drawing
+
+static void draw_page(void)
+{
+    int vx = view_x(), vy = view_y();
+    os->fill(vx - 2, vy - 2, view_w() + 4 + SB_W, view_h() + 4, K_WHITE);
+    int top = scroll, bottom = scroll + view_h();
+    for (int i = first_box_at(top); i < nbox; i++) {
+        box_t *x = &boxes[i];
+        if (x->y > bottom) break;
+        int px = vx + x->x, py = vy + x->y - top;
+        if (x->style & ST_HR) { os->fill(px, py + 3, x->w, 1, K_DK); os->fill(px, py + 4, x->w, 1, K_FACE); continue; }
+        int sel = x->link >= 0 && x->link == focus_link;
+        int foc = focus == F_VIEW;
+        if (x->style & ST_FIELD) {
+            os->fill(px, py, x->w, x->h, K_WHITE);
+            os->bevel(px, py, x->w, x->h, 0);
+            os->text(px + 4, py + 2, text + x->off, BV_FONT_UI, K_DK);
+            if (sel) os->frame(px - 1, py - 1, x->w + 2, x->h + 2, foc ? K_BLACK : K_DK);
+            continue;
+        }
+        int col = (x->style & ST_LINK) ? K_BLUE : (x->style & ST_DIM) ? K_DK : K_BLACK;
+        // words of one link on one line are joined: the gap gets the underline and highlight too
+        int gap = 0;
+        if (i > 0 && x->link >= 0 && boxes[i - 1].link == x->link && boxes[i - 1].y + boxes[i - 1].h == x->y + x->h &&
+            boxes[i - 1].x < x->x) gap = x->x - (boxes[i - 1].x + boxes[i - 1].w);
+        if (sel) { os->fill(px - 1 - gap, py, x->w + 2 + gap, x->h, foc ? K_NAVY : K_DK); col = K_WHITE; }
+        if (gap && (x->style & ST_LINK) && !(x->style & ST_BIG)) os->fill(px - gap, py + (x->style & ST_MONO ? 14 : 12), gap, 1, col);
+        const char *t = text + x->off;
+        if (x->style & ST_BIG) big_text(px, py + 2, t, col);
+        else os->text(px, py + (x->style & ST_MONO ? 0 : 1), t, font_of(x->style), col);
+        if ((x->style & ST_LINK) && !(x->style & ST_BIG)) os->fill(px, py + (x->style & ST_MONO ? 14 : 12), x->w, 1, col);
+    }
+}
+
+static void draw(void)
+{
+    draw_page();
+    // the frame and everything around the page go on top, so text cut at the edges is hidden
+    os->bevel(view_x() - 2, view_y() - 2, view_w() + 4 + SB_W, view_h() + 4, 0);
+    draw_scrollbar();
+    os->fill(0, 0, W, TOOL_H, K_FACE);
+    for (int i = 0; i < NBTN; i++) draw_button(i);
+    draw_field();
+    os->fill(0, H - STATUS_H - 2, W, STATUS_H + 2, K_FACE);
+    os->fill(2, 0, view_x() - 4, H, K_FACE);
+    os->fill(sb_x() + SB_W + 2, TOOL_H, W - sb_x() - SB_W - 2, H - TOOL_H, K_FACE);
+    os->bevel(2, H - STATUS_H, W - 4, STATUS_H - 2, 0);
+    char st[URL_MAX];
+    scpy(st, status_text, sizeof(st));
+    while (strlen(st) && os->text_width(st, BV_FONT_UI) > W - 16) st[strlen(st) - 1] = 0;
+    os->text(7, H - STATUS_H + 3, st, BV_FONT_UI, K_BLACK);
+    os->flush();
+}
+
+// ================================================================ links and status
+
+static void set_status(const char *s) { if (strcmp(status_text, s)) { scpy(status_text, s, sizeof(status_text)); dirty = 1; } }
+
+static void show_link(void)
+{
+    if (focus_link >= 0 && focus_link < nlinks) {
+        const char *u = links[focus_link];
+        set_status(!strncmp(u, "form:", 5) ? "Search box: press Enter to type" : u);
+    } else set_status(loading ? "Loading..." : "Done");
+}
+
+static void focus_on_link(int link)
+{
+    focus_link = link;
+    if (link >= 0) {
+        for (int i = 0; i < nbox; i++) {
+            if (boxes[i].link != link) continue;
+            if (boxes[i].y < scroll + 4) scroll = boxes[i].y - 20;
+            if (boxes[i].y + boxes[i].h > scroll + view_h() - 4) scroll = boxes[i].y - view_h() / 2;
+            clamp_scroll();
+            break;
+        }
+    }
+    show_link();
+    dirty = 1;
+}
+
+static void follow(int link)
+{
+    if (link < 0 || link >= nlinks) return;
+    const char *u = links[link];
+    if (!strncmp(u, "form:", 5)) {
+        char q[96] = "", eq[200], dest[URL_MAX];
+        if (!os->input_box("Search", "Text to send:", q, sizeof(q)) || !q[0]) return;
+        url_encode(q, eq, sizeof(eq));
+        snprintf(dest, sizeof(dest), "%s%s", u + 5, eq);
+        go(dest, 1);
+        return;
+    }
+    char dest[URL_MAX];
+    scpy(dest, u, sizeof(dest));
+    go(dest, 1);
+}
+
+// the first (or last) link with a box in view, for Tab from nothing
+static int first_visible_link(int backwards)
+{
+    int best = -1;
+    for (int i = 0; i < nbox; i++) {
+        box_t *x = &boxes[i];
+        if (x->link < 0) continue;
+        if (!(x->y + x->h > scroll && x->y < scroll + view_h())) continue;
+        if (!backwards) return x->link;
+        best = x->link;
+    }
+    return best;
+}
+
+static int link_at(int x, int y)
+{
+    int dy = y - view_y() + scroll, dx = x - view_x(), hit = -1;
+    if (x < view_x() || x >= view_x() + view_w() || y < view_y() || y >= view_y() + view_h()) return -1;
+    for (int i = first_box_at(dy - 30); i < nbox; i++) {
+        box_t *b = &boxes[i];
+        if (b->y > dy) break;
+        if (b->link >= 0 && dx >= b->x && dx < b->x + b->w && dy >= b->y && dy < b->y + b->h) hit = b->link;
+    }
+    return hit;
+}
+
+// ================================================================ loading, on the second thread
+
+static const char s_home[] =
+    "<title>Home</title><h1>Bevel Browser</h1>"
+    "<p>A small web browser for a small computer. It shows text, headings, lists and links. It does not run scripts or "
+    "style sheets, so it works best with simple pages.</p>"
+    "<h3>Places that work well</h3><ul>"
+    "<li><a href=\"http://frogfind.com/\">FrogFind</a> - search the web; results and pages are simplified for old computers</li>"
+    "<li><a href=\"https://text.npr.org/\">NPR text edition</a> - news as plain text</li>"
+    "<li><a href=\"https://lite.cnn.com/\">CNN Lite</a> - news headlines</li>"
+    "<li><a href=\"http://wttr.in/?0AT\">wttr.in</a> - the weather as text</li>"
+    "<li><a href=\"https://en.m.wikipedia.org/wiki/Special:Random\">Wikipedia</a> - a random article</li>"
+    "<li><a href=\"http://info.cern.ch/hypertext/WWW/TheProject.html\">The first web page</a> - CERN, 1991</li>"
+    "<li><a href=\"http://example.com/\">example.com</a> - the simplest test page</li></ul>"
+    "<h3>On this computer</h3><ul>"
+    "<li><a href=\"file:///disk/Documents/Welcome.txt\">Welcome.txt</a> on the drive</li></ul>"
+    "<h3>Keys</h3><ul>"
+    "<li><b>Tab</b> / <b>Shift+Tab</b>: next / previous link. <b>Enter</b>: follow it</li>"
+    "<li><b>Arrows</b>, <b>PgUp</b>, <b>PgDn</b>, <b>Space</b>: scroll</li>"
+    "<li><b>Ctrl+L</b> or <b>F6</b>: type an address, or words to search for</li>"
+    "<li><b>Backspace</b> or <b>Alt+Left</b>: back. <b>Alt+Right</b>: forward. <b>Alt+Home</b>: this page</li>"
+    "<li><b>F5</b>: reload. <b>Esc</b>: stop loading</li></ul>"
+    "<hr><p>Network: open <b>Network</b> in the Bevel menu to join a Wi-Fi network.</p>";
+
+// one job at a time: the window posts an address, the thread posts the answer
+static volatile int job_gen;            // the load the window wants; a newer one abandons the older
+static volatile int job_pending;
+static char job_url[URL_MAX];
+static volatile int done_gen;           // non-zero: res holds the answer for that load
+static bv_fetch_result_t res;
+static volatile int cancel, progress;
+
+static void loader(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        if (!job_pending || done_gen) { os->sleep_ms(15); continue; }
+        char u[URL_MAX];
+        __sync_synchronize();
+        int gen = job_gen;
+        scpy(u, job_url, sizeof(u));
+        job_pending = 0;
+        cancel = 0;
+        progress = 0;
+        bv_fetch_t q = {.url = u, .max_bytes = MAX_PAGE, .cancel = &cancel, .progress = &progress};
+        bv_fetch_result_t r;
+        // just after power-on the network may still be coming up: wait for it a little
+        for (int tries = 0;; tries++) {
+            os->fetch(&q, &r);
+            if (r.status != BV_NET_OFFLINE || tries >= 40 || cancel || job_gen != gen) break;
+            os->sleep_ms(200);
+        }
+        res = r;
+        __sync_synchronize();
+        done_gen = gen;
+    }
+}
+
+static void update_menu(void)
+{
+    os->menu_state(10, hpos > 0 ? 0 : BV_MI_DISABLED);
+    os->menu_state(11, hpos < hlen - 1 ? 0 : BV_MI_DISABLED);
+    os->menu_state(4, loading ? 0 : BV_MI_DISABLED);
+}
+
+static void set_loading(int on)
+{
+    if (on == loading) return;
+    loading = on;
+    os->busy(on);
+    update_menu();
+    dirty = 1;
+}
+
+static void set_page(char *s, int len, int is_plain)
+{
+    free(src);
+    src = s; src_len = len; plain = is_plain;
+    scroll = 0; focus_link = -1;
+    page_layout(view_w());
+    char t[140];
+    snprintf(t, sizeof(t), "%s - Browser", title[0] ? title : url);
+    os->win_title(t);
+    if (focus != F_URL) field_set(url);
+    dirty = 1;
+}
+
+static void error_page(const char *msg)
+{
+    char *h = malloc(600 + strlen(url) + strlen(msg));
+    if (!h) return;
+    int n = sprintf(h, "<title>Problem loading page</title><h2>The page could not be shown</h2><p>%s</p><p><code>%s</code></p>"
+                       "<p><a href=\"about:home\">Go to the home page</a></p>", msg, url);
+    set_page(h, n, 0);
+}
+
+// the answer arrived (in the window's thread)
+static void load_done(void)
+{
+    bv_fetch_result_t r = res;
+    int gen = done_gen;
+    __sync_synchronize();
+    done_gen = 0;
+    if (gen != job_gen) { os->free(r.body); os->free(r.headers); return; }     // an abandoned load
+    set_loading(0);
+    os->free(r.headers);
+    if (r.status < 0) {
+        if (r.status != BV_NET_CANCELLED) error_page(os->net_error(r.status));
+    } else {
+        if (r.url[0] && strcmp(r.url, url)) {
+            scpy(url, r.url, sizeof(url));
+            free(hist[hpos]);
+            hist[hpos] = sdup(url);
+        }
+        int is_text = !strncasecmp(r.type, "text/plain", 10);
+        int is_html = !r.type[0] || !strncasecmp(r.type, "text/html", 9) || !strncasecmp(r.type, "application/xhtml", 17);
+        if (is_text || is_html) {
+            if (r.status >= 400 && r.len < 20) {
+                char m[80];
+                snprintf(m, sizeof(m), "The server answered with error %d.", r.status);
+                error_page(m);
+            } else {
+                // the page is kept in the program's ordinary heap
+                char *copy = malloc(r.len + 1);
+                if (copy) { memcpy(copy, r.body, r.len + 1); set_page(copy, r.len, is_text); }
+                else error_page(os->net_error(BV_NET_NO_MEMORY));
+            }
+        } else {
+            char m[160];
+            snprintf(m, sizeof(m), "This is not a text page (it is \"%.60s\", %d KB). The browser shows text pages only.", r.type, r.len / 1024);
+            error_page(m);
+        }
+    }
+    os->free(r.body);
+    update_menu();
+    show_link();
+}
+
+static char *read_file(const char *path, int *len)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    char *b = n >= 0 && n <= MAX_PAGE ? malloc(n + 1) : NULL;
+    if (b) { n = fread(b, 1, n, f); b[n] = 0; *len = n; }
+    fclose(f);
+    return b;
+}
+
+static int ext_is(const char *p, const char *ext)
+{
+    const char *d = strrchr(p, '.');
+    return d && !strcasecmp(d + 1, ext);
+}
+
+static void go(const char *url_in, int push)
+{
+    char u[URL_MAX];
+    while (*url_in == ' ') url_in++;
+    if (!*url_in) return;
+    if (strstr(url_in, "://") || !strncmp(url_in, "about:", 6) || !strncmp(url_in, "file:", 5)) scpy(u, url_in, sizeof(u));
+    else if (url_in[0] == '/') snprintf(u, sizeof(u), "file://%s", url_in);
+    else if (strchr(url_in, ' ') || !strchr(url_in, '.')) {
+        // not an address: search for it
+        char q[300];
+        url_encode(url_in, q, sizeof(q));
+        snprintf(u, sizeof(u), "http://frogfind.com/?q=%s", q);
+    } else snprintf(u, sizeof(u), "http://%s", url_in);
+    for (char *c = u; *c; c++) if (*c == ' ') *c = '+';
+
+    cancel = 1;                 // any load in flight is abandoned
+    job_gen++;
+    set_loading(0);
+    scpy(url, u, sizeof(url));
+    if (push) {
+        for (int i = hpos + 1; i < hlen; i++) { free(hist[i]); hist[i] = NULL; }
+        if (hlen && hpos == HIST_MAX - 1) { free(hist[0]); memmove(hist, hist + 1, (HIST_MAX - 1) * sizeof(char *)); hpos--; }
+        hpos = hlen ? hpos + 1 : 0;
+        hist[hpos] = sdup(u);
+        hlen = hpos + 1;
+    }
+    focus = F_VIEW;
+    field_set(u);
+
+    if (!strncmp(u, "about:", 6)) {
+        char *h = malloc(sizeof(s_home));
+        if (h) { memcpy(h, s_home, sizeof(s_home)); set_page(h, sizeof(s_home) - 1, 0); }
+    } else if (!strncmp(u, "file://", 7)) {
+        int n = 0;
+        char *body = read_file(u + 7, &n);
+        if (!body) error_page("There is no such file on the drive.");
+        else set_page(body, n, !(ext_is(u, "htm") || ext_is(u, "html")));
+    } else {
+        scpy(job_url, u, sizeof(job_url));
+        __sync_synchronize();
+        job_pending = 1;
+        set_loading(1);
+    }
+    update_menu();
+    show_link();
+    dirty = 1;
+}
+
+static void stop(void)
+{
+    if (!loading) return;
+    cancel = 1;
+    job_gen++;
+    set_loading(0);
+    set_status("Stopped");
+}
+
+static void back(void) { if (hpos > 0) { hpos--; go(hist[hpos], 0); } }
+static void forward(void) { if (hpos < hlen - 1) { hpos++; go(hist[hpos], 0); } }
+static void reload(void) { if (loading) stop(); else { char u[URL_MAX]; scpy(u, url, sizeof(u)); go(u, 0); } }
+
+// ================================================================ input
+
+enum { BC_OPEN = 1, BC_HOME, BC_RELOAD, BC_STOP, BC_NETWORK = 7, BC_SOURCE, BC_CLOSE, BC_BACK, BC_FWD, BC_BM = 100 };
+static const char *const s_bm_urls[] = {"http://frogfind.com/", "https://text.npr.org/", "https://lite.cnn.com/", "http://wttr.in/?0AT",
+    "https://en.m.wikipedia.org/wiki/Special:Random", "http://info.cern.ch/hypertext/WWW/TheProject.html"};
+static const char s_menu[] =
+    "&File\n|1|&Open address...\tCtrl+L\n|3|&Reload\tF5\n|4|&Stop\tEsc\n|-\n|8|&View page source\n|7|&Network...\n|-\n|9|&Close\tAlt+F4\n"
+    "&Go\n|10|&Back\tAlt+Left\n|11|&Forward\tAlt+Right\n|2|&Home\tAlt+Home\n"
+    "&Bookmarks\n|100|&FrogFind search\n|101|&NPR text news\n|102|&CNN Lite\n|103|&Weather (wttr.in)\n|104|Wikipedia: &random article\n"
+    "|105|The f&irst web page\n";
+
+static int quit;
+
+static void command(int cmd)
+{
+    switch (cmd) {
+    case BC_OPEN: field_focus(1); break;
+    case BC_HOME: go("about:home", 1); break;
+    case BC_BACK: back(); break;
+    case BC_FWD: forward(); break;
+    case BC_RELOAD: reload(); break;
+    case BC_STOP: stop(); break;
+    case BC_NETWORK: os->run("Network", NULL); break;
+    case BC_CLOSE: quit = 1; break;
+    case BC_SOURCE:
+        if (src) {
+            FILE *f = fopen("/disk/Documents/page-source.txt", "wb");
+            if (f) { fwrite(src, 1, src_len, f); fclose(f); os->run("Editor", "/disk/Documents/page-source.txt"); }
+        }
+        break;
+    default:
+        if (cmd >= BC_BM && cmd < BC_BM + 6) go(s_bm_urls[cmd - BC_BM], 1);
+    }
+}
+
+static void scroll_by(int dy) { scroll += dy; clamp_scroll(); dirty = 1; }
+
+static int field_key(const bv_event_t *e)
+{
+    int ctrl = e->mods & BV_MOD_CTRL, len = strlen(field);
+    if (e->key == BV_K_ENTER || e->key == BV_K_KP_ENTER) { char u[URL_MAX]; scpy(u, field, sizeof(u)); go(u, 1); return 1; }
+    if (e->key == BV_K_ESC) { field_set(url); focus = F_VIEW; dirty = 1; return 1; }
+    if (ctrl && e->key == BV_K_A) { field_all = 1; dirty = 1; return 1; }
+    if (ctrl && (e->key == BV_K_C || e->key == BV_K_X)) {
+        os->clip_set(field, len);
+        if (e->key == BV_K_X) { field[0] = 0; caret = 0; field_all = 0; }
+        dirty = 1;
+        return 1;
+    }
+    if (ctrl && e->key == BV_K_V) {
+        char clip[URL_MAX];
+        os->clip_get(clip, sizeof(clip));
+        for (char *c = clip; *c; c++) if (*c == '\n' || *c == '\r' || *c == '\t') *c = ' ';
+        field_insert(clip, strlen(clip));
+        dirty = 1;
+        return 1;
+    }
+    if (e->key == BV_K_BACKSPACE) {
+        if (field_all) { field[0] = 0; caret = 0; field_all = 0; }
+        else if (caret > 0) { memmove(field + caret - 1, field + caret, len - caret + 1); caret--; }
+    } else if (e->key == BV_K_DELETE) {
+        if (field_all) { field[0] = 0; caret = 0; field_all = 0; }
+        else if (caret < len) memmove(field + caret, field + caret + 1, len - caret);
+    } else if (e->key == BV_K_LEFT) { if (field_all) caret = 0; else if (caret > 0) caret--; field_all = 0; }
+    else if (e->key == BV_K_RIGHT) { if (!field_all && caret < len) caret++; field_all = 0; }
+    else if (e->key == BV_K_HOME) { caret = 0; field_all = 0; }
+    else if (e->key == BV_K_END) { caret = len; field_all = 0; }
+    else if (e->ch >= 32 && e->ch < 127 && !ctrl) { char c = e->ch; field_insert(&c, 1); }
+    else if (e->key == BV_K_TAB) { focus = F_VIEW; }
+    else return 0;
+    dirty = 1;
+    return 1;
+}
+
+static void key(const bv_event_t *e)
+{
+    int ctrl = e->mods & BV_MOD_CTRL, alt = e->mods & BV_MOD_ALT, shift = e->mods & BV_MOD_SHIFT;
+    if (ctrl && !alt && e->key == BV_K_L) { command(BC_OPEN); return; }
+    if (!ctrl && !alt && e->key == BV_K_F6) { command(BC_OPEN); return; }
+    if (!ctrl && !alt && e->key == BV_K_F5) { reload(); return; }
+    if (ctrl && !alt && e->key == BV_K_R) { reload(); return; }
+    if (alt && !ctrl && e->key == BV_K_LEFT) { back(); return; }
+    if (alt && !ctrl && e->key == BV_K_RIGHT) { forward(); return; }
+    if (alt && !ctrl && e->key == BV_K_HOME) { go("about:home", 1); return; }
+    if (e->key == BV_K_ESC && loading) { stop(); return; }
+    if (focus == F_URL) { field_key(e); return; }
+    if (ctrl || alt) return;
+    int page = view_h() - 30;
+    switch (e->key) {
+    case BV_K_UP: scroll_by(-30); break;
+    case BV_K_DOWN: scroll_by(30); break;
+    case BV_K_PGUP: scroll_by(-page); break;
+    case BV_K_PGDN: scroll_by(page); break;
+    case BV_K_SPACE: scroll_by(shift ? -page : page); break;
+    case BV_K_HOME: scroll = 0; dirty = 1; break;
+    case BV_K_END: scroll = doc_h; clamp_scroll(); dirty = 1; break;
+    case BV_K_BACKSPACE: back(); break;
+    case BV_K_TAB: {
+        if (!nlinks) break;
+        int vis_first = first_visible_link(0), vis_last = first_visible_link(1);
+        int n = focus_link;
+        int focus_visible = n >= 0 && vis_first >= 0 && n >= vis_first && n <= vis_last;
+        if (!focus_visible && vis_first >= 0) n = shift ? vis_last : vis_first;
+        else if (n < 0) n = shift ? nlinks - 1 : 0;
+        else n = (n + (shift ? nlinks - 1 : 1)) % nlinks;
+        focus_on_link(n);
+        break;
+    }
+    case BV_K_ENTER: case BV_K_KP_ENTER: follow(focus_link); break;
+    }
+}
+
+// the pointer: buttons, the address, the scroll bar, links; dragging the page scrolls it (for touch)
+static enum { M_NONE, M_BUTTON, M_THUMB, M_PAGE } mdrag;
+static int press_x, press_y, press_scroll, press_link, dragged;
+
+static void mouse_down(int x, int y, int clicks)
+{
+    for (int i = 0; i < NBTN; i++)
+        if (x >= btns[i].x && x < btns[i].x + btns[i].w && y >= 3 && y < 27 && btn_enabled(i)) { pressed = i; mdrag = M_BUTTON; dirty = 1; return; }
+    if (x >= fx() && x < fx() + fw() && y >= 5 && y < 25) {
+        if (focus != F_URL || clicks >= 2) { field_focus(1); return; }
+        // the caret where it was clicked
+        field_all = 0;
+        int rx = x - fx() - 4, i = field_off;
+        while (field[i] && ui_w(field + field_off, i - field_off + 1) - 3 < rx) i++;
+        caret = i;
+        dirty = 1;
+        return;
+    }
+    if (focus == F_URL) { focus = F_VIEW; field_set(url); dirty = 1; }
+    int sx = sb_x();
+    if (x >= sx && x < sx + SB_W && y >= view_y() && y < view_y() + view_h()) {
+        int ty, th;
+        sb_thumb(&ty, &th);
+        if (y < view_y() + SB_W) scroll_by(-30);
+        else if (y >= view_y() + view_h() - SB_W) scroll_by(30);
+        else if (y < ty) scroll_by(-(view_h() - 30));
+        else if (y >= ty + th) scroll_by(view_h() - 30);
+        else { mdrag = M_THUMB; press_y = y; press_scroll = scroll; }
+        return;
+    }
+    mdrag = M_PAGE;
+    press_x = x; press_y = y; press_scroll = scroll; dragged = 0;
+    press_link = link_at(x, y);
+}
+
+static void mouse_move(int x, int y, int buttons)
+{
+    if (mdrag == M_THUMB) {
+        int track = view_h() - 2 * SB_W, ty, th;
+        sb_thumb(&ty, &th);
+        if (track > th && doc_h > view_h()) { scroll = press_scroll + (y - press_y) * (doc_h - view_h()) / (track - th); clamp_scroll(); dirty = 1; }
+        return;
+    }
+    if (mdrag == M_PAGE) {
+        if (!dragged && (y - press_y > 8 || press_y - y > 8 || x - press_x > 8 || press_x - x > 8)) dragged = 1;
+        if (dragged) { scroll = press_scroll - (y - press_y); clamp_scroll(); dirty = 1; }
+        return;
+    }
+    if (!buttons) {     // hovering: the link under the pointer in the status line
+        int hit = link_at(x, y);
+        if (hit >= 0 && hit != focus_link && focus == F_VIEW) { focus_link = hit; show_link(); dirty = 1; }
+    }
+}
+
+static void mouse_up(int x, int y)
+{
+    if (mdrag == M_BUTTON) {
+        int i = pressed;
+        pressed = -1;
+        dirty = 1;
+        if (i >= 0 && x >= btns[i].x && x < btns[i].x + btns[i].w && y >= 3 && y < 27) {
+            if (i == B_BACK) back(); else if (i == B_FWD) forward(); else if (i == B_RELOAD) reload(); else go("about:home", 1);
+        }
+    } else if (mdrag == M_PAGE && !dragged && press_link >= 0 && press_link == link_at(x, y)) {
+        focus_link = press_link;
+        follow(press_link);
+    }
+    mdrag = M_NONE;
+}
+
+static void resized(int w, int h)
+{
+    if (os->canvas_resize(w, h)) return;
+    W = w; H = h;
+    if (src && view_w() != laid_w) {
+        // keep the reading position roughly where it was
+        int frac = doc_h > 0 ? (int)((unsigned)scroll * 1000u / (unsigned)doc_h) : 0;  // no 64-bit division: the S3 cannot link it
+        int fl = focus_link;
+        page_layout(view_w());
+        scroll = doc_h / 1000 * frac + doc_h % 1000 * frac / 1000;
+        focus_link = fl < nlinks ? fl : -1;
+    }
+    clamp_scroll();
+    dirty = 1;
+}
+
+// ================================================================ the program
+
+int app_main(const bevel_api_t *api, const char *arg)
+{
+    os = api;
+    if (os->version < 6) {
+        os->msgbox("Browser", "This program needs a newer Bevel OS (program interface version 6).", BV_MB_OK);
+        return 1;
+    }
+    W = 600; H = 400;
+    os->win_style(BV_WIN_RESIZABLE, 360, 160);
+    os->win_menu(s_menu);
+    if (os->win_open("Browser", W, H)) return 1;
+    os->single_instance();
+    if (os->thread_start(loader, NULL, 12288)) { os->msgbox("Browser", "The browser could not start its loader.", BV_MB_OK); return 1; }
+    // started with no address: the program's own path is the argument then
+    go(arg && arg[0] && !ext_is(arg, "elf") ? arg : "about:home", 1);
+    uint32_t last_tick = 0;
+    while (!quit) {
+        bv_event_t ev;
+        if (os->event(&ev, loading ? 30 : 200)) {
+            do {
+                switch (ev.type) {
+                case BV_CLOSE: quit = 1; break;
+                case BV_KEY_DOWN: key(&ev); break;
+                case BV_MOUSE_DOWN: if (ev.button & 1) mouse_down(ev.x, ev.y, ev.repeat); break;
+                case BV_MOUSE_MOVE: mouse_move(ev.x, ev.y, ev.button); break;
+                case BV_MOUSE_UP: mouse_up(ev.x, ev.y); break;
+                case BV_WHEEL: scroll_by(-BV_WHEEL_STEPS(&ev) * 45); break;
+                case BV_RESIZE: resized(ev.x, ev.y); break;
+                case BV_COMMAND: command(ev.x); break;
+                case BV_OPEN: { char p[URL_MAX]; while (os->open_next(p, sizeof(p))) go(p, 1); break; }
+                }
+            } while (!quit && os->event(&ev, 0));
+        }
+        if (done_gen) load_done();
+        if (loading && os->ticks_ms() - last_tick > 300) {
+            last_tick = os->ticks_ms();
+            char s[64];
+            if (progress) snprintf(s, sizeof(s), "Loading... %d KB", progress / 1024 + 1);
+            else snprintf(s, sizeof(s), "Contacting the server...");
+            set_status(s);
+        }
+        if (dirty) { dirty = 0; draw(); }
+    }
+    cancel = 1;
+    return 0;
+}

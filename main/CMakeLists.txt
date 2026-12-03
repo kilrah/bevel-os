@@ -25,7 +25,8 @@ endif()
 # What goes into the image: the sample files and the four programs for this board. On the S3 the
 # 705 kB chime is not worth embedding (there is nothing to make noise), so it is not in the list.
 set(EMBEDDED "../disk/Documents/Welcome.txt" "../disk/Pictures/Bevel.bmp"
-             "${APP_DIR}/Snake.elf" "${APP_DIR}/Hello.elf" "${APP_DIR}/CrashTest.elf" "${APP_DIR}/Doom.elf")
+             "${APP_DIR}/Snake.elf" "${APP_DIR}/Hello.elf" "${APP_DIR}/CrashTest.elf" "${APP_DIR}/Doom.elf"
+             "${APP_DIR}/Browser.elf")
 if(NOT IDF_TARGET STREQUAL "esp32s3")
     # and the music player (apps/Player.c): the S3 has no sound output for it
     list(APPEND EMBEDDED "../disk/Music/Chime.wav" "${APP_DIR}/Player.elf" "${APP_DIR}/WLED.elf")
@@ -34,7 +35,7 @@ endif()
 idf_component_register(SRCS "main.c" "boot.c" "board.c" "audio.c" "clock.c" ${BOARD_SRCS}
                             "gfx.c" "comp.c" "input.c" "layout_gen.c" "serial.c" "perf.c"
                             "wm.c" "ui.c" "menu.c" "shell.c" "dlg.c" "apps.c" "apps_basic.c"
-                            "storage.c" "usb_storage.c" "usb_media.c" "app_loader.c" "app_files.c" "app_editor.c" "app_misc.c" "net.c" "remote.c" "remote_files.c" "app_net.c" "app_browser.c" "app_periph.c" "app_http.c"
+                            "storage.c" "usb_storage.c" "usb_media.c" "app_loader.c" "app_files.c" "app_editor.c" "app_misc.c" "net.c" "remote.c" "remote_files.c" "app_net.c" "app_periph.c" "app_http.c"
                             "usb_input.c" "sysstats.c" "${ASSET_DIR}/assets_gen.c"
                        INCLUDE_DIRS "." "${ASSET_DIR}"
                        REQUIRES esp_lcd esp_driver_gpio esp_driver_i2c esp_driver_i2s esp_driver_usb_serial_jtag

@@ -8,6 +8,7 @@
 // address, the clock is set from the network.
 #include <stdio.h>
 #include <string.h>
+#include <ctype.h>
 #include <stdlib.h>
 #include <unistd.h>
 #include "freertos/FreeRTOS.h"
@@ -293,15 +294,35 @@ void net_boot(void)
 
 // ---------------------------------------------------------------- HTTP
 
-typedef struct { char *ctype; int ctype_n; char location[512]; } hdr_ctx_t;
+// One request's state, filled in by the client's events: the answer's headers as they come
+typedef struct {
+    const net_req_t *r;
+    net_resp_t *out;
+    char location[512];
+    char *hdrs; int hlen, hcap;
+} hdr_ctx_t;
 
 static esp_err_t http_event(esp_http_client_event_t *e)
 {
     hdr_ctx_t *h = e->user_data;
-    if (e->event_id == HTTP_EVENT_ON_HEADER && h && h->ctype && !strcasecmp(e->header_key, "Content-Type")) {
-        strlcpy(h->ctype, e->header_value, h->ctype_n);
+    if (e->event_id != HTTP_EVENT_ON_HEADER || !h || !e->header_key || !e->header_value) return ESP_OK;
+    if (!strcasecmp(e->header_key, "Content-Type")) strlcpy(h->out->type, e->header_value, sizeof(h->out->type));
+    if (!strcasecmp(e->header_key, "Location")) strlcpy(h->location, e->header_value, sizeof(h->location));
+    int kl = strlen(e->header_key), vl = strlen(e->header_value), need = h->hlen + kl + vl + 4;
+    if (need > 32768) return ESP_OK;
+    if (need > h->hcap) {
+        int nc = h->hcap ? h->hcap * 2 : 1024;
+        while (nc < need) nc *= 2;
+        char *nb = h->r->grow ? h->r->grow(h->hdrs, h->hlen, nc) : os_grow(h->hdrs, h->hlen, nc);
+        if (!nb) return ESP_OK;
+        h->hdrs = nb; h->hcap = nc;
     }
-    if (e->event_id == HTTP_EVENT_ON_HEADER && h && !strcasecmp(e->header_key, "Location")) strlcpy(h->location, e->header_value, sizeof(h->location));
+    for (int i = 0; i < kl; i++) h->hdrs[h->hlen++] = tolower((unsigned char)e->header_key[i]);
+    h->hdrs[h->hlen++] = ':'; h->hdrs[h->hlen++] = ' ';
+    memcpy(h->hdrs + h->hlen, e->header_value, vl);
+    h->hlen += vl;
+    h->hdrs[h->hlen++] = '\n';
+    h->hdrs[h->hlen] = 0;
     return ESP_OK;
 }
 
@@ -342,43 +363,94 @@ static void redirect_target(const char *base, const char *loc, char *out, int n)
     }
 }
 
-static int fetch_once(const char *url_in, char **body, int *len, char *ctype, int ctype_n, char *final_url, int final_n,
-                      int max_bytes, volatile bool *cancel, volatile int *progress)
+static esp_http_client_method_t method_of(const char *m)
 {
-    static hdr_ctx_t hc;    // one fetch at a time (the browser serialises them)
+    if (!m || !strcasecmp(m, "GET")) return HTTP_METHOD_GET;
+    if (!strcasecmp(m, "POST")) return HTTP_METHOD_POST;
+    if (!strcasecmp(m, "PUT")) return HTTP_METHOD_PUT;
+    if (!strcasecmp(m, "DELETE")) return HTTP_METHOD_DELETE;
+    if (!strcasecmp(m, "HEAD")) return HTTP_METHOD_HEAD;
+    if (!strcasecmp(m, "PATCH")) return HTTP_METHOD_PATCH;
+    if (!strcasecmp(m, "OPTIONS")) return HTTP_METHOD_OPTIONS;
+    return HTTP_METHOD_GET;
+}
+
+// "Name: value\r\n"... onto the request
+static void set_headers(esp_http_client_handle_t c, const char *headers)
+{
+    if (!headers) return;
+    char line[512];
+    while (*headers) {
+        const char *e = strpbrk(headers, "\r\n");
+        int n = e ? (int)(e - headers) : (int)strlen(headers);
+        if (n > 0 && n < (int)sizeof(line)) {
+            memcpy(line, headers, n);
+            line[n] = 0;
+            char *colon = strchr(line, ':');
+            if (colon) {
+                *colon = 0;
+                char *v = colon + 1;
+                while (*v == ' ') v++;
+                esp_http_client_set_header(c, line, v);
+            }
+        }
+        headers += n;
+        while (*headers == '\r' || *headers == '\n') headers++;
+    }
+}
+
+static void release(const net_req_t *r, void *p) { if (p) { if (r->release) r->release(p); else free(p); } }
+
+static int request_once(const net_req_t *r, const char *url_in, net_resp_t *out)
+{
+    hdr_ctx_t hc = {.r = r, .out = out};
     char cur[512];
     strlcpy(cur, url_in, sizeof(cur));
-    memset(&hc, 0, sizeof(hc));
-    hc.ctype = ctype; hc.ctype_n = ctype_n;
+    int max_bytes = r->max_bytes > 0 ? r->max_bytes : 4 * 1024 * 1024;
     esp_http_client_config_t cfg = {
         .url = cur,
         .event_handler = http_event,
         .user_data = &hc,
-        .timeout_ms = 12000,
+        .timeout_ms = r->timeout_ms > 0 ? r->timeout_ms : 12000,
         .buffer_size = 4096,
         .buffer_size_tx = 2048,
         .crt_bundle_attach = esp_crt_bundle_attach,
         .user_agent = "Mozilla/5.0 (compatible; BevelBrowser/1.0; " OS_CHIP ")",
         .keep_alive_enable = false,
+        .disable_auto_redirect = true,
     };
     esp_http_client_handle_t c = esp_http_client_init(&cfg);
     if (!c) return -5;
-    esp_http_client_set_header(c, "Accept", "text/html,text/plain,*/*;q=0.5");
-    esp_http_client_set_header(c, "Accept-Encoding", "identity");
+    esp_http_client_method_t method = method_of(r->method);
+    const void *body = r->body;
+    int body_len = body ? r->body_len : 0;
     int status = -2;
     char *buf = NULL;
     int n = 0, cap = 0;
     for (int hop = 0; hop < 7; hop++) {
         hc.location[0] = 0;
-        if (cancel && *cancel) { status = -4; break; }
-        if (esp_http_client_open(c, 0) != ESP_OK) { status = -2; break; }
+        hc.hlen = 0;
+        if (hc.hdrs) hc.hdrs[0] = 0;
+        out->type[0] = 0;
+        if (r->cancel && *r->cancel) { status = -4; break; }
+        esp_http_client_set_method(c, method);
+        esp_http_client_set_header(c, "Accept", "text/html,text/plain,*/*;q=0.5");
+        esp_http_client_set_header(c, "Accept-Encoding", "identity");
+        set_headers(c, r->headers);
+        if (esp_http_client_open(c, body_len) != ESP_OK) { status = -2; break; }
+        if (body_len && esp_http_client_write(c, body, body_len) != body_len) { status = -2; break; }
         int64_t clen = esp_http_client_fetch_headers(c);
         status = esp_http_client_get_status_code(c);
         if ((status == 301 || status == 302 || status == 303 || status == 307 || status == 308) && hc.location[0]) {
             char next[512];
             redirect_target(cur, hc.location, next, sizeof(next));
             strlcpy(cur, next, sizeof(cur));
-            if (ctype && ctype_n) ctype[0] = 0;
+            if (status == 303 || ((status == 301 || status == 302) && method == HTTP_METHOD_POST)) {
+                method = HTTP_METHOD_GET;
+                body = NULL;
+                body_len = 0;
+                esp_http_client_delete_header(c, "Content-Type");
+            }
             esp_http_client_close(c);
             esp_http_client_set_url(c, cur);
             status = -2;
@@ -386,50 +458,55 @@ static int fetch_once(const char *url_in, char **body, int *len, char *ctype, in
         }
         if (clen > max_bytes) { status = -3; break; }
         cap = clen > 0 ? (int)clen + 1 : 32768;
-        buf = heap_caps_malloc(cap, MALLOC_CAP_SPIRAM);
+        buf = r->grow ? r->grow(NULL, 0, cap) : heap_caps_malloc(cap, MALLOC_CAP_SPIRAM);
         if (!buf) { status = -5; break; }
         for (;;) {
-            if (cancel && *cancel) { status = -4; break; }
+            if (r->cancel && *r->cancel) { status = -4; break; }
             if (n + 4096 + 1 > cap) {
                 if (cap >= max_bytes) { status = -3; break; }
-                cap = cap * 2 > max_bytes + 1 ? max_bytes + 1 : cap * 2;
-                if (cap < n + 4097) cap = n + 4097;
-                char *nb = os_grow(buf, n, cap);
+                int nc = cap * 2 > max_bytes + 1 ? max_bytes + 1 : cap * 2;
+                if (nc < n + 4097) nc = n + 4097;
+                char *nb = r->grow ? r->grow(buf, n, nc) : os_grow(buf, n, nc);
                 if (!nb) { status = -5; break; }
                 buf = nb;
+                cap = nc;
             }
-            int r = esp_http_client_read(c, buf + n, 4096);
-            if (r < 0) { if (n == 0) status = -2; break; }
-            if (r == 0) break;
-            n += r;
-            if (progress) *progress = n;
+            int got = esp_http_client_read(c, buf + n, 4096);
+            if (got < 0) { if (n == 0) status = -2; break; }
+            if (got == 0) break;
+            n += got;
+            if (r->progress) *r->progress = n;
             if (n > max_bytes) { status = -3; break; }
         }
         break;
     }
-    if (final_url && final_n) strlcpy(final_url, cur, final_n);
+    strlcpy(out->url, cur, sizeof(out->url));
     esp_http_client_close(c);
     esp_http_client_cleanup(c);
-    if (status < 0) { free(buf); return status; }
-    if (!buf) { buf = heap_caps_malloc(1, MALLOC_CAP_SPIRAM); n = 0; if (!buf) return -5; }
+    if (status < 0) { release(r, buf); release(r, hc.hdrs); return status; }
+    if (!buf) {
+        buf = r->grow ? r->grow(NULL, 0, 1) : heap_caps_malloc(1, MALLOC_CAP_SPIRAM);
+        n = 0;
+        if (!buf) { release(r, hc.hdrs); return -5; }
+    }
     buf[n] = 0;
-    *body = buf;
-    *len = n;
+    out->body = buf;
+    out->len = n;
+    out->headers = hc.hdrs;
     return status;
 }
 
-int net_fetch(const char *url, char **body, int *len, char *ctype, int ctype_n, char *final_url, int final_n,
-              int max_bytes, volatile bool *cancel, volatile int *progress)
+int net_request(const net_req_t *r, net_resp_t *out)
 {
-    *body = NULL; *len = 0;
-    if (ctype && ctype_n) ctype[0] = 0;
-    if (!net_online()) return -1;
-    int r = fetch_once(url, body, len, ctype, ctype_n, final_url, final_n, max_bytes, cancel, progress);
+    memset(out, 0, sizeof(*out));
+    if (!r->url) return out->status = -2;
+    if (!net_online()) return out->status = -1;
+    int st = request_once(r, r->url, out);
     // many sites no longer answer on plain http at all: try the secure address
-    if (r == -2 && !strncasecmp(url, "http://", 7) && !(cancel && *cancel)) {
+    if (st == -2 && !strncasecmp(r->url, "http://", 7) && !(r->cancel && *r->cancel)) {
         char https[520];
-        snprintf(https, sizeof(https), "https://%s", url + 7);
-        r = fetch_once(https, body, len, ctype, ctype_n, final_url, final_n, max_bytes, cancel, progress);
+        snprintf(https, sizeof(https), "https://%s", r->url + 7);
+        st = request_once(r, https, out);
     }
-    return r;
+    return out->status = st;
 }

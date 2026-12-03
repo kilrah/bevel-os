@@ -47,6 +47,7 @@
 #include "sysstats.h"
 #include "app_periph.h"
 #include "app_http.h"
+#include "net.h"
 #include "esp_timer.h"
 #include <math.h>
 #include <time.h>
@@ -89,6 +90,13 @@ typedef struct {
     uint64_t cpu_rt, cpu_at;    // both tasks' run time, and when it was read (os_task_cpu)
     int cpu_pct;
     bool relaunch;              // start it again when it ends (relaunch)
+    // its window's frame (win_style, win_menu): set before win_open
+    int win_flags, min_w, min_h;
+    void *menu_mem;             // the menu bar: its items and their labels, in one block
+    menu_item_t *menubar;
+    struct { int16_t id; uint8_t flags; } mstate[48];
+    int busy;                   // busy(1) not yet undone
+    int last_rw, last_rh;       // the last size sent as BV_RESIZE
 } app_t;
 
 static app_t s_apps[MAX_APPS];
@@ -135,13 +143,18 @@ static void cv_paint(widget_t *w, gfx_t *g)
     if (!a || !a->canvas) return;
     if (a->overlay >= 0) disp_overlay_place(a->overlay, g->ox, g->oy);
     gfx_blit_rgb222(g, 0, 0, a->cw, a->ch, a->canvas, a->cw);
+    // a window made larger than the canvas (until the program makes a new one)
+    if (w->r.w > a->cw) gfx_fill(g, a->cw, 0, w->r.w - a->cw, w->r.h, C_GREY);
+    if (w->r.h > a->ch) gfx_fill(g, 0, a->ch, a->cw, w->r.h - a->ch, C_GREY);
 }
 
 static bool cv_key(widget_t *w, const event_t *e)
 {
     app_t *a = w->win->user;
     if (!a) return false;
-    if (e->mods & MOD_ALT) return false;
+    // Alt with a letter is the menu bar's; Alt with the arrows, Home and End is the program's
+    if ((e->mods & MOD_ALT) && !(e->key == K_LEFT || e->key == K_RIGHT || e->key == K_UP || e->key == K_DOWN ||
+                                 e->key == K_HOME || e->key == K_END)) return false;
     bv_event_t b = {.type = e->down ? BV_KEY_DOWN : BV_KEY_UP, .key = e->key, .ch = e->ch, .mods = e->mods & 7, .repeat = e->repeat};
     push_event(a, &b);
     return true;
@@ -176,6 +189,37 @@ static bool appwin_close(window_t *w)
 
 typedef struct { app_t *a; const char *title; int w, h, res; } open_req_t;
 
+// --- the frame: a new size, menu commands
+
+static void appwin_resize(window_t *w)
+{
+    app_t *a = w->user;
+    if (!a || !a->canvas_w) return;
+    int cw = wm_client_w(w), ch = wm_client_h(w);
+    ui_set_rect(a->canvas_w, 0, 0, cw, ch);
+    if (cw == a->last_rw && ch == a->last_rh) return;
+    a->last_rw = cw; a->last_rh = ch;
+    bv_event_t b = {.type = BV_RESIZE, .x = cw, .y = ch};
+    push_event(a, &b);
+}
+
+static void appwin_command(window_t *w, int cmd)
+{
+    app_t *a = w->user;
+    if (!a) return;
+    bv_event_t b = {.type = BV_COMMAND, .x = cmd};
+    push_event(a, &b);
+}
+
+static int appwin_menu_state(window_t *w, int cmd)
+{
+    app_t *a = w->user;
+    if (!a) return 0;
+    for (int i = 0; i < (int)(sizeof(a->mstate) / sizeof(a->mstate[0])); i++)
+        if (a->mstate[i].id == cmd) return a->mstate[i].flags;
+    return 0;
+}
+
 static void gui_open(void *arg)
 {
     open_req_t *r = arg;
@@ -191,8 +235,17 @@ static void gui_open(void *arg)
     memset(a->canvas, 0, r->w * r->h);
     a->cw = r->w; a->ch = r->h;
     gfx_init(&a->g, a->canvas, a->cw, 0, 0, a->cw, a->ch);
-    window_t *w = wm_create(r->title, r->w, r->h, 0);
+    window_t *w = wm_create(r->title, r->w, r->h, (a->win_flags & BV_WIN_RESIZABLE) ? WIN_RESIZABLE : 0);
     if (!w) return;
+    if (a->menubar) wm_set_menubar(w, a->menubar);
+    if (a->win_flags & BV_WIN_RESIZABLE) {
+        w->min_w = (a->min_w > 64 ? a->min_w : 64) + (w->r.w - wm_client_w(w));
+        w->min_h = (a->min_h > 32 ? a->min_h : 32) + (w->r.h - wm_client_h(w));
+    }
+    w->on_resize = appwin_resize;
+    w->on_command = appwin_command;
+    w->on_menu_state = appwin_menu_state;
+    a->last_rw = r->w; a->last_rh = r->h;
     w->icon = strcasestr(a->name, "snake") || strcasestr(a->name, "doom") ? &icon16_game
             : strcasestr(a->name, "player") ? &icon16_sound : &icon16_app;
     w->user = a;
@@ -810,6 +863,210 @@ static uintptr_t app_resolver(const char *name)
     return 0;
 }
 
+// --- API version 6: the window's frame, the clipboard, other programs, HTTP
+
+static int api_win_style(int flags, int min_w, int min_h)
+{
+    app_t *a = cur_app();
+    if (!a || a->win) return -1;
+    a->win_flags = flags;
+    a->min_w = min_w;
+    a->min_h = min_h;
+    return 0;
+}
+
+typedef struct { app_t *a; int w, h, res; } resize_req_t;
+static void gui_canvas_resize(void *arg)
+{
+    resize_req_t *r = arg;
+    app_t *a = r->a;
+    r->res = -1;
+    if (!a->canvas || r->w < 1 || r->h < 1 || r->w > SCREEN_W || r->h > SCREEN_H) return;
+    uint8_t *c = heap_caps_aligned_alloc(16, r->w * r->h + 16, MALLOC_CAP_SPIRAM);
+    if (!c) return;
+    memset(c, 0, r->w * r->h);
+    if (a->overlay >= 0) { disp_overlay_free(a->overlay); a->overlay = -1; }   // canvas16 makes a new one
+    free(a->canvas);
+    a->canvas = c;
+    a->cw = r->w; a->ch = r->h;
+    gfx_init(&a->g, a->canvas, a->cw, 0, 0, a->cw, a->ch);
+    if (a->canvas_w) ui_invalidate(a->canvas_w);
+    r->res = 0;
+}
+static int api_canvas_resize(int w, int h)
+{
+    ENTER_R(-1);
+    resize_req_t r = {a, w, h, -1};
+    ev_call_sync(gui_canvas_resize, &r);
+    LEAVE;
+    return r.res;
+}
+
+// "&File\n|1|&Open...\tCtrl+O\n|-\n&Go\n..." to the window manager's menus, in one block
+static int api_win_menu(const char *spec)
+{
+    app_t *a = cur_app();
+    if (!a || !spec || a->win) return -1;
+    int tops = 0, items = 0, len = strlen(spec);
+    for (const char *l = spec; *l;) {
+        const char *e = strchr(l, '\n');
+        if (*l == '|') items++; else if (*l != '\n') tops++;
+        if (!e) break;
+        l = e + 1;
+    }
+    if (!tops) return -1;
+    size_t bytes = (tops + 1) * sizeof(menu_item_t) + (items + tops) * sizeof(menu_item_t) + len + 1;
+    char *mem = heap_caps_calloc(1, bytes, MALLOC_CAP_SPIRAM);
+    if (!mem) return -1;
+    menu_item_t *bar = (menu_item_t *)mem, *it = bar + tops + 1;
+    char *text = (char *)(it + items + tops);
+    memcpy(text, spec, len + 1);
+    int t = -1;
+    for (char *l = text; l && *l;) {
+        char *e = strchr(l, '\n');
+        if (e) *e = 0;
+        if (*l == '|') {
+            if (t >= 0) {
+                if (l[1] == '-') it->label = "-";
+                else {
+                    it->cmd = atoi(l + 1);
+                    char *lab = strchr(l + 1, '|');
+                    it->label = lab ? lab + 1 : l + 1;
+                }
+                it++;
+            }
+        } else if (*l) {
+            if (t >= 0) it++;                   // the end of the menu before
+            t++;
+            bar[t].label = l;
+            bar[t].sub = it;
+        }
+        l = e ? e + 1 : NULL;
+    }
+    free(a->menu_mem);
+    a->menu_mem = mem;
+    a->menubar = bar;
+    return 0;
+}
+
+static void api_menu_state(int id, int flags)
+{
+    app_t *a = cur_app();
+    if (!a) return;
+    int n = sizeof(a->mstate) / sizeof(a->mstate[0]), free_at = -1;
+    for (int i = 0; i < n; i++) {
+        if (a->mstate[i].id == id) { a->mstate[i].flags = flags; return; }
+        if (!a->mstate[i].id && free_at < 0) free_at = i;
+    }
+    if (free_at >= 0) { a->mstate[free_at].id = id; a->mstate[free_at].flags = flags; }
+}
+
+typedef struct { app_t *a; const char *title, *prompt; char *buf; int size, res; } ib_req_t;
+static void gui_input_box(void *arg)
+{
+    ib_req_t *r = arg;
+    r->res = inputbox(r->a->win, r->title, r->prompt, r->buf, r->size) ? 1 : 0;
+}
+static int api_input_box(const char *title, const char *prompt, char *buf, int size)
+{
+    ENTER_R(0);
+    int res = 0;
+    if (buf && size > 0) {
+        ib_req_t r = {a, title ? title : a->name, prompt ? prompt : "", buf, size, 0};
+        ev_call_sync(gui_input_box, &r);
+        res = r.res;
+    }
+    a->last_poll_ms = os_uptime_ms();
+    LEAVE;
+    return res;
+}
+
+typedef struct { const char *text; char *buf; int len, size; } clip_req_t;
+static void gui_clip_set(void *arg) { clip_req_t *r = arg; clip_set(r->text, r->len); }
+static void gui_clip_get(void *arg)
+{
+    clip_req_t *r = arg;
+    int n = 0;
+    const char *c = clip_get(&n);
+    r->len = c ? n : 0;
+    if (r->size > 0) {
+        int k = r->len < r->size - 1 ? r->len : r->size - 1;
+        if (k > 0) memcpy(r->buf, c, k);
+        r->buf[k > 0 ? k : 0] = 0;
+    }
+}
+static void api_clip_set(const char *text, int len)
+{
+    ENTER;
+    if (text) { clip_req_t r = {text, NULL, len < 0 ? (int)strlen(text) : len, 0}; ev_call_sync(gui_clip_set, &r); }
+    LEAVE;
+}
+static int api_clip_get(char *buf, int size)
+{
+    ENTER_R(0);
+    clip_req_t r = {NULL, buf, 0, buf ? size : 0};
+    ev_call_sync(gui_clip_get, &r);
+    LEAVE;
+    return r.len;
+}
+
+typedef struct { char *program, *arg; } run_req_t;
+static void gui_run(void *arg)
+{
+    run_req_t *r = arg;
+    if (strchr(r->program, '/')) os_run_elf_arg(r->program, r->arg);
+    else app_launch_name(r->program, r->arg);
+    free(r->program);
+    free(r->arg);
+    free(r);
+}
+static int api_run(const char *program, const char *arg)
+{
+    if (!program || !*program) return -1;
+    run_req_t *r = malloc(sizeof(run_req_t));
+    if (!r) return -1;
+    r->program = strdup(program);
+    r->arg = arg ? strdup(arg) : NULL;
+    ev_call(gui_run, r);
+    return 0;
+}
+
+static void gui_busy_on(void *arg) { wm_busy(true); }
+static void gui_busy_off(void *arg) { wm_busy(false); }
+static void api_busy(int on)
+{
+    ENTER;
+    if (on) { a->busy++; ev_call_sync(gui_busy_on, NULL); }
+    else if (a->busy > 0) { a->busy--; ev_call_sync(gui_busy_off, NULL); }
+    LEAVE;
+}
+
+// the answer goes into the program's own memory, freed with it
+static void *fetch_grow(void *old, size_t keep, size_t size)
+{
+    void *p = api_alloc((int)size);
+    if (p && old && keep) memcpy(p, old, keep);
+    if (p && old) api_free(old);
+    return p;
+}
+static int api_fetch(const bv_fetch_t *q, bv_fetch_result_t *res)
+{
+    if (!q || !res) return BV_NET_UNREACHABLE;
+    ENTER_R(BV_NET_UNREACHABLE);
+    net_req_t r = {q->method, q->url, q->headers, q->body, q->body_len, q->max_bytes, q->timeout_ms,
+                   q->cancel, q->progress, fetch_grow, api_free};
+    net_resp_t out;
+    net_request(&r, &out);
+    res->status = out.status;
+    res->body = out.body;
+    res->len = out.len;
+    res->headers = out.headers;
+    strlcpy(res->type, out.type, sizeof(res->type));
+    strlcpy(res->url, out.url, sizeof(res->url));
+    LEAVE;
+    return res->status;
+}
+
 // --- API version 5: header pins, LED strips, the network
 
 static int api_pin_list(bv_pin_t *pins, int max) { ENTER_R(0); int r = periph_pin_list(a, pins, max); LEAVE; return r; }
@@ -859,6 +1116,8 @@ static const bevel_api_t s_api = {
     api_net_addr, api_http_open, api_http_next, api_http_reply,
     api_udp_open, api_udp_recv, api_udp_send, api_udp_close,
     api_relaunch,
+    api_win_style, api_canvas_resize, api_win_menu, api_menu_state, api_input_box, api_clip_set, api_clip_get,
+    api_run, api_busy, api_fetch, net_error_text,
 };
 
 // ---------------------------------------------------------------- lifecycle
@@ -887,6 +1146,7 @@ static void app_release(app_t *a)
 {
     if (a->worker) { task_end(a->worker, &a->w_in_api); a->worker = NULL; }
     audio_stop_owner(a);
+    while (a->busy > 0) { a->busy--; wm_busy(false); }
     periph_release_owner(a);
     nethttp_release_owner(a);
     gui_cleanup(a);
@@ -905,6 +1165,11 @@ static void app_release(app_t *a)
     a->pending = NULL;
     free(a->arg);
     a->arg = NULL;
+    free(a->menu_mem);          // the window (and its menu bar) went with gui_cleanup
+    a->menu_mem = NULL;
+    a->menubar = NULL;
+    a->win_flags = a->min_w = a->min_h = 0;
+    memset(a->mstate, 0, sizeof(a->mstate));
     a->used = false;
 }
 
@@ -1211,6 +1476,12 @@ void app_launch_sd(int i)
 void app_player(const char *arg)
 {
     os_run_elf_arg(DISK_ROOT "/Apps/Player.elf", arg);
+}
+
+// the web browser is a program too (apps/Browser.c): an address for it, or NULL for its home page
+void app_browser(const char *arg)
+{
+    os_run_elf_arg(DISK_ROOT "/Apps/Browser.elf", arg);
 }
 
 void app_loader_start(void)

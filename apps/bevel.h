@@ -12,12 +12,15 @@
 extern "C" {
 #endif
 
-#define BEVEL_API_VERSION 5
+#define BEVEL_API_VERSION 6
 #define BV_RGB(r, g, b) ((uint8_t)((((b) & 3) << 4) | (((g) & 3) << 2) | ((r) & 3)))  // each 0..3
 
 // BV_MOUSE_DOWN: repeat is the click count (2 = double click). BV_WHEEL (version 3): BV_WHEEL_STEPS(ev)
 // notches, positive = up (away from the user). BV_OPEN (version 3): files were handed over, see open_next.
-enum { BV_NONE = 0, BV_KEY_DOWN, BV_KEY_UP, BV_MOUSE_DOWN, BV_MOUSE_UP, BV_MOUSE_MOVE, BV_CLOSE, BV_OPEN, BV_WHEEL };
+// BV_RESIZE (version 6): the window's client area is now x by y pixels (see canvas_resize). BV_COMMAND
+// (version 6): a menu item was chosen, x is its id (see win_menu).
+enum { BV_NONE = 0, BV_KEY_DOWN, BV_KEY_UP, BV_MOUSE_DOWN, BV_MOUSE_UP, BV_MOUSE_MOVE, BV_CLOSE, BV_OPEN, BV_WHEEL,
+       BV_RESIZE, BV_COMMAND };
 #define BV_WHEEL_STEPS(ev) ((int8_t)(ev)->key)
 enum { BV_FONT_UI = 0, BV_FONT_BOLD = 1, BV_FONT_MONO = 2 };
 enum { BV_MOD_CTRL = 1, BV_MOD_SHIFT = 2, BV_MOD_ALT = 4 };
@@ -27,7 +30,7 @@ enum { BV_K_A = 0x04, BV_K_D = 0x07, BV_K_N = 0x11, BV_K_P = 0x13, BV_K_R = 0x15
        BV_K_ENTER = 0x28, BV_K_ESC = 0x29, BV_K_BACKSPACE = 0x2A, BV_K_TAB = 0x2B, BV_K_SPACE = 0x2C,
        BV_K_MINUS = 0x2D, BV_K_EQUAL = 0x2E, BV_K_HOME = 0x4A, BV_K_PGUP = 0x4B, BV_K_DELETE = 0x4C, BV_K_END = 0x4D,
        BV_K_PGDN = 0x4E, BV_K_RIGHT = 0x4F, BV_K_LEFT = 0x50, BV_K_DOWN = 0x51, BV_K_UP = 0x52,
-       BV_K_KP_MINUS = 0x56, BV_K_KP_PLUS = 0x57 };
+       BV_K_KP_MINUS = 0x56, BV_K_KP_PLUS = 0x57, BV_K_F5 = 0x3E, BV_K_F6 = 0x3F, BV_K_KP_ENTER = 0x58 };
 enum { BV_SND_U8_MONO = 0, BV_SND_S16_MONO = 1, BV_SND_S16_STEREO = 2 };
 #define BV_RGB565(r, g, b) ((uint16_t)((((r) & 0xF8) << 8) | (((g) & 0xFC) << 3) | ((b) >> 3)))   // each 0..255
 enum { BV_MB_OK = 1, BV_MB_YESNO = 3, BV_ID_OK = 1, BV_ID_YES = 3, BV_ID_NO = 4 };
@@ -62,6 +65,33 @@ typedef struct {
     int body_len;
     uint32_t client_ip;         // network byte order
 } bv_http_req_t;
+
+// Windows and menus (version 6)
+enum { BV_WIN_RESIZABLE = 1 };
+enum { BV_MI_DISABLED = 1, BV_MI_CHECKED = 2 };
+
+// An HTTP or HTTPS request made by the program (version 6). Redirects are followed (a 303, or a 301/302
+// after a POST, goes on as a GET). Errors are negative: BV_NET_* (net_error gives a sentence for each).
+enum { BV_NET_OFFLINE = -1, BV_NET_UNREACHABLE = -2, BV_NET_TOO_LARGE = -3, BV_NET_CANCELLED = -4, BV_NET_NO_MEMORY = -5 };
+typedef struct {
+    const char *method;         // "GET" if NULL; "POST", "PUT", "DELETE", "HEAD", "PATCH", "OPTIONS"
+    const char *url;            // http:// or https://
+    const char *headers;        // extra request headers, "Name: value\r\n" each, or NULL
+    const void *body;           // the request's body, or NULL
+    int body_len;
+    int max_bytes;              // the largest answer taken (0: 4 MB)
+    int timeout_ms;             // 0: 12 s
+    volatile int *cancel;       // set to non-zero (from another thread) to stop, or NULL
+    volatile int *progress;     // bytes received so far, or NULL
+} bv_fetch_t;
+typedef struct {
+    int status;                 // the HTTP status (200...), or BV_NET_*
+    char *body;                 // the answer, NUL-terminated; free it with os->free. NULL on error
+    int len;
+    char *headers;              // the answer's headers, "name: value\n" each, names in lower case; os->free
+    char type[96];              // its Content-Type, or ""
+    char url[512];              // where it came from in the end (after redirects)
+} bv_fetch_result_t;
 
 typedef struct {
     uint8_t type;       // BV_*
@@ -191,6 +221,34 @@ typedef struct bevel_api {
     void (*udp_close)(int sock);
     // Start this program again (with the file it was started with) once it has ended.
     void (*relaunch)(void);
+
+    // ---- API version 6 ----
+    // The window's frame. win_style before win_open: BV_WIN_RESIZABLE lets the user resize and maximise
+    // it, down to min_w x min_h. Each new size comes as a BV_RESIZE event; the canvas (and the true-colour
+    // layer) keep theirs until canvas_resize makes new ones of that size (contents cleared; canvas16 must
+    // be asked for again). 0 on success.
+    int  (*win_style)(int flags, int min_w, int min_h);
+    int  (*canvas_resize)(int w, int h);
+    // A menu bar, before win_open (it adds to the window's height, not to the canvas). One item per line:
+    // a top-level menu ("&File"), an item under it ("|1|&Reload\tF5": its id 1..32767, the label, and
+    // after a tab the keys shown for it), or a separator ("|-"). Choosing one sends BV_COMMAND. The
+    // program handles the keys itself (they also come as key events). menu_state: BV_MI_* flags for an id.
+    int  (*win_menu)(const char *spec);
+    void (*menu_state)(int id, int flags);
+    // The system's line of text to type, modal to the window: 1 if OK was chosen (buf holds the text).
+    int  (*input_box)(const char *title, const char *prompt, char *buf, int size);
+    // The clipboard (text). clip_get returns the clipboard's length (it copies what fits), 0 if empty.
+    void (*clip_set)(const char *text, int len);
+    int  (*clip_get)(char *buf, int size);
+    // Start a built-in program by name ("Editor", "Network", "Files"...) or a program file (a path), with
+    // a file or address for it, or NULL. 0 if started.
+    int  (*run)(const char *program, const char *arg);
+    // The hourglass pointer, while on (counted; cleared when the program ends).
+    void (*busy)(int on);
+    // HTTP(S). Waits for the whole answer, so call it from the second thread (thread_start) to keep
+    // the window answering. Returns res->status.
+    int  (*fetch)(const bv_fetch_t *req, bv_fetch_result_t *res);
+    const char *(*net_error)(int code);     // a sentence for a BV_NET_* code
 } bevel_api_t;
 
 int app_main(const bevel_api_t *os, const char *arg);
