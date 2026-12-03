@@ -45,6 +45,11 @@
 #include "comp.h"
 #include "usb_media.h"
 #include "sysstats.h"
+#include "app_periph.h"
+#include "app_http.h"
+#include "esp_timer.h"
+#include <math.h>
+#include <time.h>
 #include "../apps/bevel.h"
 
 #define MAX_APPS 4
@@ -83,6 +88,7 @@ typedef struct {
     uint32_t crash_cause, crash_pc, crash_addr;
     uint64_t cpu_rt, cpu_at;    // both tasks' run time, and when it was read (os_task_cpu)
     int cpu_pct;
+    bool relaunch;              // start it again when it ends (relaunch)
 } app_t;
 
 static app_t s_apps[MAX_APPS];
@@ -765,7 +771,7 @@ static int app_vfprintf(FILE *f, const char *fmt, va_list ap)
 #if CONFIG_IDF_TARGET_ESP32S3
 #define LIBGCC_TARGET(X) X(__divsf3)
 #else
-#define LIBGCC_TARGET(X)
+#define LIBGCC_TARGET(X) X(__bswapsi2)
 #endif
 #define LIBGCC_LIST(X) LIBGCC_TARGET(X) X(__divdi3) X(__udivdi3) X(__moddi3) X(__umoddi3) X(__muldi3) X(__ashldi3) X(__lshrdi3) X(__ashrdi3) X(__clzsi2) X(__ctzsi2) X(__adddf3) X(__subdf3) X(__muldf3) X(__divdf3) X(__extendsfdf2) X(__truncdfsf2) X(__fixdfsi) X(__fixunsdfsi) X(__floatsidf) X(__floatunsidf) X(__floatdidf) X(__fixdfdi) X(__eqdf2) X(__nedf2) X(__ltdf2) X(__ledf2) X(__gtdf2) X(__gedf2) X(__unorddf2)
 #define X(n) extern void n(void);
@@ -782,6 +788,13 @@ static const struct { const char *name; void *fn; } s_overrides[] = {
     {"strlen", strlen}, {"strcmp", strcmp}, {"strncmp", strncmp}, {"strcasecmp", strcasecmp}, {"strncasecmp", strncasecmp},
     {"strchr", strchr}, {"strrchr", strrchr}, {"strncpy", strncpy}, {"strcpy", strcpy}, {"strcat", strcat}, {"strstr", strstr},
     {"atoi", atoi}, {"snprintf", snprintf}, {"vsnprintf", vsnprintf}, {"sscanf", sscanf}, {"abs", abs},
+    {"atof", atof}, {"strtol", strtol}, {"strtoul", strtoul}, {"strtoull", strtoull}, {"sprintf", sprintf},
+    {"strlcpy", strlcpy}, {"strnlen", strnlen}, {"memchr", memchr}, {"rand", rand},
+    {"isalnum", isalnum}, {"isspace", isspace}, {"tolower", tolower}, {"toupper", toupper},
+    {"sqrt", sqrt}, {"sqrtf", sqrtf}, {"powf", powf}, {"logf", logf}, {"log10f", log10f}, {"fmin", fmin}, {"fmax", fmax},
+    {"time", time}, {"mktime", mktime}, {"esp_timer_get_time", esp_timer_get_time},
+    {"heap_caps_get_free_size", heap_caps_get_free_size}, {"heap_caps_get_largest_free_block", heap_caps_get_largest_free_block},
+    {"heap_caps_get_total_size", heap_caps_get_total_size},
     {"__errno", __errno}, {"__getreent", __getreent}, {"_ctype_", (void *)_ctype_},
 #define X(n) {#n, n},
     LIBGCC_LIST(X)
@@ -797,6 +810,41 @@ static uintptr_t app_resolver(const char *name)
     return 0;
 }
 
+// --- API version 5: header pins, LED strips, the network
+
+static int api_pin_list(bv_pin_t *pins, int max) { ENTER_R(0); int r = periph_pin_list(a, pins, max); LEAVE; return r; }
+static int api_pin_claim(int gpio) { ENTER_R(BV_PIN_ERR_NONE); int r = periph_pin_claim(a, a->name, gpio); LEAVE; return r; }
+static void api_pin_release(int gpio) { ENTER; periph_pin_release(a, gpio); LEAVE; }
+static int api_pin_mode(int gpio, int mode) { ENTER_R(-1); int r = periph_pin_mode(a, gpio, mode); LEAVE; return r; }
+static void api_pin_write(int gpio, int level) { ENTER; periph_pin_write(a, gpio, level); LEAVE; }
+static int api_pin_read(int gpio) { ENTER_R(-1); int r = periph_pin_read(a, gpio); LEAVE; return r; }
+static int api_pin_pwm(int gpio, int freq, int bits, uint32_t duty) { ENTER_R(-1); int r = periph_pin_pwm(a, gpio, freq, bits, duty); LEAVE; return r; }
+static int api_led_open(int gpio, const bv_led_timing_t *t) { ENTER_R(-1); int r = periph_led_open(a, gpio, t); LEAVE; return r; }
+static int api_led_write(int strip, const uint8_t *bytes, int len) { ENTER_R(-1); int r = periph_led_write(a, strip, bytes, len); LEAVE; return r; }
+static int api_led_busy(int strip) { ENTER_R(0); int r = periph_led_busy(a, strip); LEAVE; return r; }
+static void api_led_close(int strip) { ENTER; periph_led_close(a, strip); LEAVE; }
+static int api_net_addr(char *ip, int size, uint8_t mac[6]) { ENTER_R(0); int r = nethttp_addr(ip, size, mac); LEAVE; return r; }
+static int api_http_open(int port) { ENTER_R(-1); int r = nethttp_open(a, port); LEAVE; return r; }
+static int api_http_next(bv_http_req_t *req, int timeout_ms)
+{
+    ENTER_R(0);
+    int r = req ? nethttp_next(a, req, timeout_ms < 0 ? 0 : timeout_ms > 2000 ? 2000 : timeout_ms) : 0;
+    LEAVE;
+    return r;
+}
+static int api_http_reply(int status, const char *type, const char *headers, const void *body, int len)
+{
+    ENTER_R(-1);
+    int r = nethttp_reply(a, status, type, headers, body, len);
+    LEAVE;
+    return r;
+}
+static int api_udp_open(int port, uint32_t group) { ENTER_R(-1); int r = nethttp_udp_open(a, port, group); LEAVE; return r; }
+static int api_udp_recv(int sock, void *buf, int size, uint32_t *ip, uint16_t *port) { ENTER_R(0); int r = nethttp_udp_recv(a, sock, buf, size, ip, port); LEAVE; return r; }
+static int api_udp_send(int sock, uint32_t ip, uint16_t port, const void *buf, int len) { ENTER_R(-1); int r = nethttp_udp_send(a, sock, ip, port, buf, len); LEAVE; return r; }
+static void api_udp_close(int sock) { ENTER; nethttp_udp_close(a, sock); LEAVE; }
+static void api_relaunch(void) { app_t *a = cur_app(); if (a) a->relaunch = true; }
+
 static const bevel_api_t s_api = {
     BEVEL_API_VERSION, api_win_open, api_win_title, api_event, api_clear, api_fill, api_frame, api_pixel, api_line,
     api_text, api_text_width, api_blit, api_bevel, api_flush, api_flush_rect, api_file_read, api_file_write,
@@ -806,6 +854,11 @@ static const bevel_api_t s_api = {
     api_stream_close, api_thread_start, api_thread_running, api_file_dialog, api_dir_list, api_single_instance,
     api_open_next, api_cd_disc, api_cd_read, api_cd_text, api_cd_eject,
     api_flush16_rect,
+    api_pin_list, api_pin_claim, api_pin_release, api_pin_mode, api_pin_write, api_pin_read, api_pin_pwm,
+    api_led_open, api_led_write, api_led_busy, api_led_close,
+    api_net_addr, api_http_open, api_http_next, api_http_reply,
+    api_udp_open, api_udp_recv, api_udp_send, api_udp_close,
+    api_relaunch,
 };
 
 // ---------------------------------------------------------------- lifecycle
@@ -834,6 +887,8 @@ static void app_release(app_t *a)
 {
     if (a->worker) { task_end(a->worker, &a->w_in_api); a->worker = NULL; }
     audio_stop_owner(a);
+    periph_release_owner(a);
+    nethttp_release_owner(a);
     gui_cleanup(a);
     if (a->overlay >= 0) { disp_overlay_free(a->overlay); a->overlay = -1; }
     for (int i = 0; i < MAX_APP_FILES; i++) if (a->files[i]) { fclose(a->files[i]); a->files[i] = NULL; }
@@ -841,6 +896,9 @@ static void app_release(app_t *a)
     a->mem = NULL;
     free(a->canvas);
     a->canvas = NULL;
+    // not the program's global destructors (.fini_array): its memory is already gone, and they would
+    // run on this task, where a fault stops the whole system
+    a->elf.fini_count = 0;
     esp_elf_deinit(&a->elf);
     if (a->q) { vQueueDelete(a->q); a->q = NULL; }
     for (pend_t *p = a->pending; p;) { pend_t *n = p->next; free(p); p = n; }
@@ -855,7 +913,12 @@ static void gui_app_exited(void *arg)
     app_t *a = arg;
     if (!a->used) return;
     vTaskDelay(pdMS_TO_TICKS(20)); // let the task finish deleting itself
+    bool again = a->relaunch && !a->crashed;
+    char path[300], *start_arg = again && a->arg ? strdup(a->arg) : NULL;
+    strlcpy(path, a->path, sizeof(path));
     app_release(a);
+    if (again) os_run_elf_arg(path, start_arg);
+    free(start_arg);
 }
 
 static void app_task(void *arg)
@@ -945,6 +1008,7 @@ static void install_handlers(void *arg)
 void app_loader_init(void)
 {
     elf_set_symbol_resolver(app_resolver);
+    periph_init();
 #if CONFIG_IDF_TARGET_ESP32S3
     install_handlers(NULL);                                     // this core
     esp_ipc_call_blocking(1 - xPortGetCoreID(), install_handlers, NULL);   // and the other one

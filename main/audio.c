@@ -19,6 +19,7 @@
 #include "esp_log.h"
 #include "board.h"
 #include "audio.h"
+#include "app_periph.h"
 #include "os.h"
 
 // Saved settings, not hardware: every board has a volume and a switch for the system sounds, even
@@ -134,10 +135,30 @@ static void mix_block(int32_t *acc)
 
 int audio_output(void) { return s_out_wanted; }
 
-void audio_set_output(int output)
+// GPIO1-4 on the expansion header are the external DAC's while it is the output (or about to be, or
+// still): otherwise a program may claim them (app_periph.c).
+bool audio_uses_external_pins(void) { return s_out_wanted == AUDIO_OUT_EXTERNAL || s_out_now == AUDIO_OUT_EXTERNAL; }
+
+static bool external_pins_held(char *who, int size)
 {
-    if (output >= 0 && output < AUDIO_OUT_COUNT) s_out_wanted = output;
+    const int pins[] = {BOARD_I2S_WS, BOARD_I2S_DOUT, BOARD_I2S_BCLK, BOARD_I2S_MCLK};
+    for (int i = 0; i < 4; i++) if (periph_pin_holder(pins[i], who, size)) return true;
+    return false;
 }
+
+bool audio_set_output(int output)
+{
+    if (output < 0 || output >= AUDIO_OUT_COUNT) return false;
+    char who[32];
+    if (output == AUDIO_OUT_EXTERNAL && external_pins_held(who, sizeof(who))) {
+        ESP_LOGW(TAG, "the external DAC's pins (GPIO1-4) are in use by %s", who);
+        return false;
+    }
+    s_out_wanted = output;
+    return true;
+}
+
+bool audio_external_blocked_by(char *who, int size) { return external_pins_held(who, size); }
 
 const char *audio_output_name(int output)
 {
@@ -188,8 +209,14 @@ static void apply_output(int output)
     }
     i2s_channel_enable(s_tx);
     if (s_out_now == AUDIO_OUT_SPEAKER && !speaker_on()) {
-        ESP_LOGE(TAG, "the ES8311 did not start, going back to the external DAC");
-        s_out_wanted = AUDIO_OUT_EXTERNAL;
+        char who[32];
+        if (external_pins_held(who, sizeof(who))) {
+            ESP_LOGE(TAG, "the ES8311 did not start, and the external DAC's pins are in use by %s", who);
+            s_out_wanted = s_out_now;
+        } else {
+            ESP_LOGE(TAG, "the ES8311 did not start, going back to the external DAC");
+            s_out_wanted = AUDIO_OUT_EXTERNAL;
+        }
     } else if (s_out_now != output) {
         s_out_wanted = s_out_now;
     } else {

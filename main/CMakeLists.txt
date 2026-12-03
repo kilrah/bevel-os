@@ -7,13 +7,13 @@ if(IDF_TARGET STREQUAL "esp32s3")
     # ESP32-S3 VGA devkit: the LCD-peripheral scan-out, the PIE kernels that fill it, and the
     # self-test that measures the sync signals on the pins
     set(BOARD_SRCS "display_vga.c" "vga.c" "pie.S" "diag.c")
-    set(BOARD_REQUIRES esp_driver_uart esp_driver_pcnt xtensa)
+    set(BOARD_REQUIRES esp_driver_uart esp_driver_pcnt esp_driver_ledc esp_driver_rmt xtensa)
     set(APP_DIR "../disk/Apps/esp32s3")
 else()
     # Guition JC1060P470-V2: MIPI-DSI panel, capacitive touch, camera connector, wired Ethernet,
     # microSD on the second SDMMC slot
     set(BOARD_SRCS "display_dsi.c" "touch.c" "app_camera.c")
-    set(BOARD_REQUIRES esp_driver_ledc esp_driver_sdmmc sdmmc esp_mm esp_eth riscv espressif__esp_video)
+    set(BOARD_REQUIRES esp_driver_ledc esp_driver_rmt esp_driver_sdmmc sdmmc esp_mm esp_eth riscv espressif__esp_video)
     set(APP_DIR "../disk/Apps/esp32p4")
 endif()
 
@@ -28,13 +28,13 @@ set(EMBEDDED "../disk/Documents/Welcome.txt" "../disk/Pictures/Bevel.bmp"
              "${APP_DIR}/Snake.elf" "${APP_DIR}/Hello.elf" "${APP_DIR}/CrashTest.elf" "${APP_DIR}/Doom.elf")
 if(NOT IDF_TARGET STREQUAL "esp32s3")
     # and the music player (apps/Player.c): the S3 has no sound output for it
-    list(APPEND EMBEDDED "../disk/Music/Chime.wav" "${APP_DIR}/Player.elf")
+    list(APPEND EMBEDDED "../disk/Music/Chime.wav" "${APP_DIR}/Player.elf" "${APP_DIR}/WLED.elf")
 endif()
 
 idf_component_register(SRCS "main.c" "boot.c" "board.c" "audio.c" "clock.c" ${BOARD_SRCS}
                             "gfx.c" "comp.c" "input.c" "layout_gen.c" "serial.c" "perf.c"
                             "wm.c" "ui.c" "menu.c" "shell.c" "dlg.c" "apps.c" "apps_basic.c"
-                            "storage.c" "usb_storage.c" "usb_media.c" "app_loader.c" "app_files.c" "app_editor.c" "app_misc.c" "net.c" "remote.c" "remote_files.c" "app_net.c" "app_browser.c"
+                            "storage.c" "usb_storage.c" "usb_media.c" "app_loader.c" "app_files.c" "app_editor.c" "app_misc.c" "net.c" "remote.c" "remote_files.c" "app_net.c" "app_browser.c" "app_periph.c" "app_http.c"
                             "usb_input.c" "sysstats.c" "${ASSET_DIR}/assets_gen.c"
                        INCLUDE_DIRS "." "${ASSET_DIR}"
                        REQUIRES esp_lcd esp_driver_gpio esp_driver_i2c esp_driver_i2s esp_driver_usb_serial_jtag

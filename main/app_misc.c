@@ -191,7 +191,15 @@ static void set_apply(widget_t *w, int code)
     audio_system_sounds = ui_checked(s_sd.sounds);
     if (vol != audio_volume) { audio_volume = vol; if (w == s_sd.volume) audio_chime(CHIME_INFO); }
     int out = ui_dropdown_sel(s_sd.output);
-    if (out >= 0 && out != audio_output()) { audio_set_output(out); audio_chime(CHIME_INFO); }
+    if (out >= 0 && out != audio_output()) {
+        char who[32], msg[160];
+        if (audio_set_output(out)) audio_chime(CHIME_INFO);
+        else if (audio_external_blocked_by(who, sizeof(who))) {
+            ui_dropdown_select(s_sd.output, audio_output());
+            snprintf(msg, sizeof(msg), "The external DAC's pins (GPIO1-4) are in use by %s. Close it first to use the DAC.", who);
+            msgbox(w->win, "Sound output", msg, MB_WARN, MB_OK);
+        }
+    }
 #endif
     int z = ui_dropdown_sel(s_sd.zones);
     if (z >= 0 && z != clock_zone()) clock_set_zone(z);

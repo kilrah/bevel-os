@@ -17,7 +17,10 @@ extern int audio_system_sounds;
 // speaker cannot be started, audio_output() goes back to the external DAC.
 enum { AUDIO_OUT_EXTERNAL = 0, AUDIO_OUT_SPEAKER, AUDIO_OUT_COUNT };
 int  audio_output(void);
-void audio_set_output(int output);
+// false if refused: the external DAC cannot be chosen while a program holds GPIO1-4
+bool audio_set_output(int output);
+bool audio_uses_external_pins(void);                    // GPIO1-4 are the sound output's (app_periph.c)
+bool audio_external_blocked_by(char *who, int size);    // a program holds GPIO1-4: its name
 const char *audio_output_name(int output);
 
 // Play a block of samples once. The samples must stay valid until the voice ends or is stopped

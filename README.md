@@ -45,6 +45,7 @@ at 2x, not photos. More in [captures/](captures/), all from the real board.
 - [Building and flashing](#building-and-flashing)
 - [Apps and files](#apps-and-files)
 - [Music player](#music-player)
+- [WLED](#wled)
 - [Doom](#doom)
 - [Limitations](#limitations)
 - [What the human did](#what-the-human-did)
@@ -62,7 +63,8 @@ at 2x, not photos. More in [captures/](captures/), all from the real board.
   Browser. On the P4 board also Camera (live picture, pictures saved as BMP).
 - Loadable programs: ELF files in `/disk/Apps`, run in their own task (and optionally a second
   thread) through the function table in `apps/bevel.h`. Included: Snake (4.8 KB), Hello, CrashTest,
-  Doom and, on the P4 board, [Player](#music-player): WAV, MP3 and audio CDs.
+  Doom and, on the P4 board, [Player](#music-player): WAV, MP3 and audio CDs, and [WLED](#wled) for
+  addressable LED strips on the expansion header.
 - A crash in an app's own code becomes an error dialog and the desktop keeps running; a hung app
   is marked "not responding" and can be ended.
 - Remote screen: with Settings > Remote access switched on, `http://<board address>/` in a browser
@@ -333,6 +335,30 @@ already open rather than starting another copy.
   CD spinning up or a file dialog does not interrupt the sound. Tracks of the same sample rate follow
   each other with no gap; a change of rate waits for the queued sound to finish first.
 
+## WLED
+
+On the P4 board, `/disk/Apps/WLED.elf` is [WLED](https://github.com/wled/WLED) built as a loadable
+program (`tools/build_wled.sh`, from a WLED checkout next to this repository, branch `bevel-os`, after
+`npm run build` there; the port's glue is `apps/wled/`). Run it from Files or the Terminal (`run WLED.elf`).
+
+- **Window**: WLED's control page drawn natively: power, brightness, a colour wheel for the three
+  colours, the effect and palette lists with each effect's own sliders, the presets, the LEDs as they
+  are now, and the first output's pin, length and chip type.
+- **Web page**: WLED's own page, served through the OS on `http://<board address>:8080/` (port 80
+  is the system's). Everything is there, settings included, except WiFi & Network: the OS connects
+  the board, so WLED has no network settings of its own.
+- **Files**: WLED's file system is `/disk/WLED` (`cfg.json`, `presets.json`, ...).
+- **Pins**: only the expansion header's free pins (JP1) can be chosen. GPIO5 (display reset) and
+  GPIO7/8 (I2C) are the system's; GPIO1-4 are too while the external DAC is the sound output, and
+  the other way round, Settings will not switch to the external DAC while a program holds them.
+  Strips go out on RMT channels (four in the whole system); PWM outputs use LEDC.
+- **Clock**: WLED takes the time from the OS clock instead of NTP.
+- Restarting WLED from its page restarts the program, not the board.
+
+Programs reach the hardware and the network through program interface version 5 (`apps/bevel.h`):
+header pins (claimed and released, freed when the program ends), PWM, LED strips, the board's
+address, a web server on a port of the program's own (`main/app_http.c`) and UDP sockets.
+
 ## Doom
 
 Doom is a loadable app built from [doomgeneric](https://github.com/ozkl/doomgeneric) (GPL v2,
@@ -462,6 +488,11 @@ copy of it so it can be restored to the drive. If you distribute firmware images
 `Doom.elf`, the GPL's source requirement applies to that part, and all of that source is in this
 repository. To build without Doom, remove the `"${APP_DIR}/Doom.elf"` line from the `EMBEDDED` list
 in `main/CMakeLists.txt` and the `BUNDLED(Doom, ...)` line in `main/storage.c`.
+
+WLED is the other exception: it is under the EUPL 1.2, so `apps/wled/` and the built
+`disk/Apps/esp32p4/WLED.elf` (which the P4 firmware also carries) are distributed under the EUPL 1.2,
+and its source is the WLED repository's `bevel-os` branch. To build without it, remove
+`"${APP_DIR}/WLED.elf"` from `main/CMakeLists.txt` and the `BUNDLED(WLED, ...)` line in `main/storage.c`.
 
 The Doom shareware data file (`doom1.wad`, id Software) is not included. The ESP-IDF components
 `elf_loader`, `usb_host_hid` and `usb_host_msc` (Apache-2.0) are downloaded by the component manager at build time.

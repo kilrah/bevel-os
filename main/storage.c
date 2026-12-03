@@ -102,6 +102,9 @@ bool storage_init(void)
         BUNDLED(Player, "Player.elf");      // the music player: WAV, MP3 and audio CDs
 #endif
         BUNDLED(Doom, "Doom.elf");
+#if CONFIG_IDF_TARGET_ESP32P4
+        BUNDLED(WLED, "WLED.elf");          // LED strips on the expansion header (apps/wled)
+#endif
         extern const char pic_start[] asm("_binary_Bevel_bmp_start");
         extern const char pic_end[] asm("_binary_Bevel_bmp_end");
         if (s_new_firmware) {

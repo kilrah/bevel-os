@@ -8,8 +8,11 @@
 // through os->event(). All coordinates are canvas pixels; colours are RGB222 (see BV_RGB).
 #pragma once
 #include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
 
-#define BEVEL_API_VERSION 4
+#define BEVEL_API_VERSION 5
 #define BV_RGB(r, g, b) ((uint8_t)((((b) & 3) << 4) | (((g) & 3) << 2) | ((r) & 3)))  // each 0..3
 
 // BV_MOUSE_DOWN: repeat is the click count (2 = double click). BV_WHEEL (version 3): BV_WHEEL_STEPS(ev)
@@ -38,6 +41,27 @@ enum { BV_CD_TITLE = 0, BV_CD_PERFORMER = 1 };
 #define BV_CD_SECTOR 2352
 typedef struct { uint8_t number, audio, preemphasis, pad; uint32_t lba, sectors; } bv_cd_track_t;
 typedef struct { uint32_t id; int tracks; bv_cd_track_t track[99]; } bv_cd_disc_t;
+
+// Expansion header pins (version 5). state says who holds a pin; user names the holder.
+enum { BV_PIN_FREE = 0, BV_PIN_MINE = 1, BV_PIN_TAKEN = 2, BV_PIN_SYSTEM = 3 };
+enum { BV_PIN_OK = 0, BV_PIN_ERR_NONE = -1, BV_PIN_ERR_SYSTEM = -2, BV_PIN_ERR_TAKEN = -3 };
+enum { BV_PIN_IN = 0, BV_PIN_IN_PULLUP, BV_PIN_IN_PULLDOWN, BV_PIN_OUT, BV_PIN_OUT_OD };
+enum { BV_PINCAP_OUT = 1, BV_PINCAP_IN = 2, BV_PINCAP_PWM = 4, BV_PINCAP_LED = 8 };
+typedef struct { int8_t gpio; uint8_t header, state, caps; char user[28]; } bv_pin_t;
+// One bit on an LED strip's wire: high and low times of a 0 and of a 1 (ns), and the reset gap (us)
+typedef struct { uint16_t t0h, t0l, t1h, t1l, reset_us; } bv_led_timing_t;
+// A request to a program's web server (version 5)
+enum { BV_HTTP_GET = 1, BV_HTTP_POST = 2, BV_HTTP_DELETE = 4, BV_HTTP_PUT = 8, BV_HTTP_PATCH = 16, BV_HTTP_HEAD = 32, BV_HTTP_OPTIONS = 64 };
+typedef struct {
+    int method;                 // BV_HTTP_*
+    char uri[512];              // path and query ("/json/state?x=1")
+    char type[96];              // Content-Type of the body, or ""
+    char host[64];              // Host header, or ""
+    char if_none_match[48];     // If-None-Match header, or ""
+    const uint8_t *body;        // the body (complete), or NULL
+    int body_len;
+    uint32_t client_ip;         // network byte order
+} bv_http_req_t;
 
 typedef struct {
     uint8_t type;       // BV_*
@@ -131,6 +155,45 @@ typedef struct bevel_api {
     // pixels, and the system shows them again by itself when the window moves or is uncovered, so a
     // program only flushes what it has drawn.
     void (*flush16_rect)(int x, int y, int w, int h);
+
+    // ---- API version 5 ----
+    // Pins on the board's expansion header, for programs that drive hardware of their own. pin_list says
+    // what the header has and who holds each pin. A program claims a pin before using it, and its pins are
+    // freed when it ends. A pin the system uses (the sound output on GPIO1-4 while the external DAC is the
+    // output, the display's reset line, the shared I2C bus) cannot be claimed.
+    int  (*pin_list)(bv_pin_t *pins, int max);                              // how many the header has
+    int  (*pin_claim)(int gpio);                                            // BV_PIN_OK or BV_PIN_ERR_*
+    void (*pin_release)(int gpio);
+    // on a pin this program holds
+    int  (*pin_mode)(int gpio, int mode);                                   // BV_PIN_IN... ; 0, or -1
+    void (*pin_write)(int gpio, int level);
+    int  (*pin_read)(int gpio);                                             // 0, 1, or -1
+    int  (*pin_pwm)(int gpio, int freq_hz, int bits, uint32_t duty);        // freq 0 stops it; 0, or -1
+    // Addressable LED strips (WS2812 and the like): one RMT channel per strip, four at a time in the whole
+    // system. led_write sends a frame of bytes as they go down the wire; it waits for the frame before it
+    // (and its reset time) to finish, not for this one.
+    int  (*led_open)(int gpio, const bv_led_timing_t *timing);             // a strip number >= 0, or -1
+    int  (*led_write)(int strip, const uint8_t *bytes, int len);            // 0, or -1
+    int  (*led_busy)(int strip);                                            // 1 while a frame is going out
+    void (*led_close)(int strip);
+    // The network. net_addr gives the board's address ("192.168.0.10") and MAC; 1 while it has one.
+    int  (*net_addr)(char *ip, int size, uint8_t mac[6]);
+    // A web server of the program's own on a port (not 80, which is the system's): its requests wait,
+    // one at a time, until the program takes one with http_next and answers it with http_reply (within
+    // 10 s, or the client gets 503). The request and its body stay valid until the reply.
+    int  (*http_open)(int port);                                            // 0 on success
+    int  (*http_next)(bv_http_req_t *req, int timeout_ms);                  // 1 and a request, or 0
+    int  (*http_reply)(int status, const char *type, const char *headers, const void *body, int len);
+    // UDP sockets (addresses are IPv4 in network byte order, as inet_addr gives them). recv does not wait.
+    int  (*udp_open)(int port, uint32_t multicast_group);                   // a socket >= 0, or -1 (port 0: any)
+    int  (*udp_recv)(int sock, void *buf, int size, uint32_t *from_ip, uint16_t *from_port); // bytes, or 0
+    int  (*udp_send)(int sock, uint32_t ip, uint16_t port, const void *buf, int len);       // 0, or -1
+    void (*udp_close)(int sock);
+    // Start this program again (with the file it was started with) once it has ended.
+    void (*relaunch)(void);
 } bevel_api_t;
 
 int app_main(const bevel_api_t *os, const char *arg);
+#ifdef __cplusplus
+}
+#endif
