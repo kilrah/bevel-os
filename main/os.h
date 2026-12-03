@@ -8,7 +8,7 @@
 #include "board.h"
 
 #define OS_NAME "Bevel OS"
-#define OS_VERSION "1.0"
+#define OS_VERSION "2.0"
 #define OS_CHIP BOARD_CHIP
 
 // Which core runs what. The GUI task (window manager, compositor, built-in apps) lives on

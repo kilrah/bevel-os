@@ -39,7 +39,7 @@ static const char *TAG = "os";
 // boot.c extends it by a few seconds when something *is* mounted (a hub, or a receiver whose
 // keyboard and mouse have not appeared yet) and ends it as soon as a pointer answers, so this number
 // is only paid by a machine with nothing attached: raise it if a cold receiver enumerates later.
-#define BOOT_INPUT_WAIT_MS 4000
+#define BOOT_INPUT_WAIT_MS 2500
 
 void usb_input_start(void);
 #if BOARD_HAS_TOUCH
