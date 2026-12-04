@@ -13,6 +13,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <ctype.h>
+#include <sys/stat.h>
 #include "bevel.h"
 #include "app_font.h"
 
@@ -68,6 +69,8 @@ static void show_link(void);
 #if WEB_ENGINE
 #include "web_lib.h"
 static int engine;                      // the page engine (/System/Web.lib) draws the page, with its fonts
+static int engine_ok;                   // it could (File > Text only turns it off)
+#define TEXT_ONLY_FILE "/disk/System/Browser/text-only"     // there while Text only is chosen
 static web_doc_t *doc;
 static web_host_t s_web_host;           // what the engine's scripts get from the program
 static void eng_open(const char *s, int len, int is_plain, const char *ctype);
@@ -919,7 +922,8 @@ static const char s_home_text[] =
 #if WEB_ENGINE
 static const char s_home_engine[] =
     "<p>A small web browser for a small computer. It shows pages with their style sheets, fonts and pictures, and "
-    "sends forms. It does not run scripts yet, so pages that need them may look unfinished.</p>";
+    "sends forms, and runs their scripts (File &gt; Run scripts). Big pages are slow; File &gt; Text only shows "
+    "pages as plain text instead.</p>";
 #endif
 static const char s_home[] =
     "<h3>Places that work well</h3><ul>"
@@ -1314,6 +1318,19 @@ static int eng_scroll_to(const char *u)
     clamp_scroll();
     dirty = 1;
     return 1;
+}
+
+// the page engine on or off (File > Text only): its page is let go, with what it was fetching
+static void set_engine(int on)
+{
+    if (!on && doc) { web_free(doc); doc = NULL; }
+    hover = NULL;
+    res_gen++;
+    rcancel = 1;
+    res_waiting = 0; relayout = 0; refresh_on = 0; doc_w = 0; scroll_x = 0;
+    free(img_page); img_page = NULL;
+    engine = on;
+    dirty = 1;
 }
 
 static void eng_open(const char *s, int len, int is_plain, const char *ctype)
@@ -1814,13 +1831,14 @@ static int eng_key(const bv_event_t *e)
 
 // ================================================================ input
 
-enum { BC_OPEN = 1, BC_HOME, BC_RELOAD, BC_STOP, BC_NETWORK = 7, BC_SOURCE, BC_CLOSE, BC_BACK, BC_FWD, BC_SCRIPTS = 12, BC_BM = 100 };
+enum { BC_OPEN = 1, BC_HOME, BC_RELOAD, BC_STOP, BC_NETWORK = 7, BC_SOURCE, BC_CLOSE, BC_BACK, BC_FWD, BC_SCRIPTS = 12,
+       BC_TEXT_ONLY, BC_BM = 100 };
 static const char *const s_bm_urls[] = {"http://frogfind.com/", "https://text.npr.org/", "https://lite.cnn.com/", "http://wttr.in/?0AT",
     "https://en.m.wikipedia.org/wiki/Special:Random", "http://info.cern.ch/hypertext/WWW/TheProject.html"};
 static const char s_menu[] =
     "&File\n|1|&Open address...\tCtrl+L\n|3|&Reload\tF5\n|4|&Stop\tEsc\n|-\n|8|&View page source\n"
 #if WEB_ENGINE
-    "|12|Run &scripts\n"
+    "|12|Run &scripts\n|13|&Text only\n"
 #endif
     "|7|&Network...\n|-\n|9|&Close\tAlt+F4\n"
     "&Go\n|10|&Back\tAlt+Left\n|11|&Forward\tAlt+Right\n|2|&Home\tAlt+Home\n"
@@ -1848,6 +1866,21 @@ static void command(int cmd)
         os->menu_state(BC_SCRIPTS, s_web_host.scripts ? BV_MI_CHECKED : 0);
         reload();
         break;
+    case BC_TEXT_ONLY: {
+        if (!engine_ok) break;
+        set_engine(!engine);
+        os->menu_state(BC_TEXT_ONLY, engine ? 0 : BV_MI_CHECKED);
+        os->menu_state(BC_SCRIPTS, engine ? (s_web_host.scripts ? BV_MI_CHECKED : 0) : BV_MI_DISABLED);
+        // remembered for the next time
+        if (engine) remove(TEXT_ONLY_FILE);
+        else { mkdir("/disk/System/Browser", 0777); FILE *f = fopen(TEXT_ONLY_FILE, "wb"); if (f) fclose(f); }
+        // the page again, drawn the other way
+        if (loading) stop();
+        char u[URL_MAX];
+        scpy(u, url, sizeof(u));
+        go(u, 0);
+        break;
+    }
 #endif
     case BC_SOURCE:
         if (src) {
@@ -2083,8 +2116,8 @@ static void resized(int w, int h)
     if (os->canvas_resize(w, h)) return;
     W = w; H = h;
 #if WEB_ENGINE
+    ov_key = -1;                // a new canvas: the layer is made again, with a key of its own
     if (engine) {
-        ov_key = -1;            // a new canvas: the layer is made again, with a key of its own
         // the engine keeps the place itself if nothing moved; otherwise keep the reading position roughly
         int frac = doc_h > 0 ? (int)((unsigned)scroll * 1000u / (unsigned)doc_h) : 0;
         int old_h = doc_h;
@@ -2121,10 +2154,13 @@ int app_main(const bevel_api_t *api, const char *arg)
 #if WEB_ENGINE
     // the page engine is a library (program interface 8), and needs its fonts; without them the page
     // is shown as text
-    engine = web_lib_open(os) == 0 && web_init("/disk/System/Fonts") == 0;
-    if (!engine) os->log("[browser] no page engine (/System/Web.lib) or no fonts in /disk/System/Fonts: text view\n");
+    engine_ok = web_lib_open(os) == 0 && web_init("/disk/System/Fonts") == 0;
+    if (!engine_ok) os->log("[browser] no page engine (/System/Web.lib) or no fonts in /disk/System/Fonts: text view\n");
+    FILE *tf = fopen(TEXT_ONLY_FILE, "rb");     // Text only was chosen last time
+    if (tf) fclose(tf);
+    engine = engine_ok && !tf;
     // the page's scripts (localStorage keeps its files in /disk/System/Browser)
-    s_web_host.scripts = engine;
+    s_web_host.scripts = engine_ok;
     s_web_host.now_ms = os->ticks_ms;
     s_web_host.log = js_log;
     s_web_host.dialog = dialog;
@@ -2133,6 +2169,7 @@ int app_main(const bevel_api_t *api, const char *arg)
     s_web_host.stack_size = SCRIPT_STACK - 128 * 1024;    // the rest for the engine's own calls (layout...)
     web_set_host(&s_web_host);
     os->menu_state(BC_SCRIPTS, engine ? BV_MI_CHECKED : BV_MI_DISABLED);
+    os->menu_state(BC_TEXT_ONLY, !engine_ok ? BV_MI_DISABLED : engine ? 0 : BV_MI_CHECKED);
 #endif
     // the loader decodes pictures for the engine (PNG's inflate tables are on the stack)
     if (os->thread_start(loader, NULL, 32768)) { os->msgbox("Browser", "The browser could not start its loader.", BV_MB_OK); return 1; }

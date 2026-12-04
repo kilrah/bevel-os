@@ -228,7 +228,8 @@ C and a little assembly). The full description is in [docs/OS-REPORT.md](docs/OS
   `apps/web/js.c` and `apps/web/prelude.js`): the DOM, events, timers, `fetch` and
   `XMLHttpRequest`, `localStorage` (kept in `/disk/System/Browser`) and `getComputedStyle`, enough
   for WLED's own web page. Scripts run on a 512 KB stack in PSRAM (the interface's
-  `big_stack_call`, version 7); File > Run scripts turns them off. On the S3 (no true-colour layer)
+  `big_stack_call`, version 7); File > Run scripts turns them off. File > Text only shows pages as
+  text instead of with the engine (remembered in `/disk/System/Browser/text-only`). On the S3 (no true-colour layer)
   the browser lays HTML out as text: headings, lists, links, preformatted text and simple search
   forms.
 - **Bundled files** (`main/storage.c`, `tools/pack_bundle.py`): the programs, sample files and fonts
