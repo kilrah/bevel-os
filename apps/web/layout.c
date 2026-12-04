@@ -754,10 +754,11 @@ static float run_lines(L_t *L, run_t *R, items_t *I, float y, float *last_base)
             if (can_break_before && it->kind != IT_SPACE && it->kind != IT_CLOSE) { last_opp = end; x_at_opp = x; }
             if ((it->kind == IT_TEXT || it->kind == IT_ATOMIC) && has_content && x + it->w > avail + 0.01f) {
                 if (last_opp > start) { end = last_opp; break; }
-                // no place to break: a word too long for the line is cut (if it is text)
+                // no place to break: a long word (an address, say) too wide for the line is cut; a short one
+                // sticks out, as browsers have it (a number in a narrow bubble)
             }
             if (it->kind == IT_TEXT && x + it->w > avail + 0.01f && it->len > 1 && it->st->white_space != WS_PRE &&
-                it->st->white_space != WS_NOWRAP && (it->w > R->w || it->st->word_break)) {
+                it->st->white_space != WS_NOWRAP && ((it->w > R->w && it->len >= 12) || it->st->word_break)) {
                 if (has_content && last_opp > start) { end = last_opp; break; }
                 if (!has_content || it->w > R->w) {
                     // split the word where the line ends
@@ -1193,6 +1194,58 @@ static int offset_to(web_node_t *n, web_node_t *anc, float *x, float *y)
     return 1;
 }
 
+static void extent(web_doc_t *d, web_node_t *n, float ox, float oy, float *maxx, float *maxy, int depth);
+
+// a box that clips what it holds: how far that goes (its scroll size), and its scroll position kept in it
+static void scroll_box(web_doc_t *d, web_node_t *n, const edges_t *e)
+{
+    n->lflags |= LF_SCROLL;
+    float mx = n->w - e->bd.r, my = n->h - e->bd.b;
+    for (int32_t f = n->frag_first; f >= 0; f = d->frags[f].next) {
+        frag_t *fr = &d->frags[f];
+        if (fr->x + fr->w + e->pd.r > mx) mx = fr->x + fr->w + e->pd.r;
+        if (fr->y + fr->h + e->pd.b > my) my = fr->y + fr->h + e->pd.b;
+        if (fr->kind == FR_BOX) extent(d, fr->node, 0, 0, &mx, &my, 1);
+    }
+    for (web_node_t *c = n->first; c; c = dom_next(c, n)) {
+        if (c->type != N_ELEM || !(c->lflags & LF_BOX) || c->lc != n || (c->lflags & LF_IN_RUN)) continue;
+        float cx = 0, cy = 0;
+        extent(d, c, 0, 0, &cx, &cy, 1);
+        if (cx + c->m[1] + e->pd.r > mx) mx = cx + c->m[1] + e->pd.r;
+        if (cy + c->m[2] + e->pd.b > my) my = cy + c->m[2] + e->pd.b;
+    }
+    n->scw = mx + e->bd.r;
+    n->sch = my + e->bd.b;
+    // what can be scrolled to
+    float xm = n->scw - n->w, ym = n->sch - n->h;
+    if (n->sx > xm) n->sx = xm > 0 ? xm : 0;
+    if (n->sy > ym) n->sy = ym > 0 ? ym : 0;
+    if (n->sx < 0) n->sx = 0;
+    if (n->sy < 0) n->sy = 0;
+}
+
+typedef struct { web_node_t *n; lin_t in; } abs_rec_t;
+
+static void abs_keep(web_doc_t *d, web_node_t *a, const lin_t *in)
+{
+    if (d->nabsr == d->cap_absr) {
+        int nc = d->cap_absr ? d->cap_absr * 2 : 32;
+        abs_rec_t *r = realloc(d->absr, nc * sizeof(abs_rec_t));
+        if (!r) return;
+        d->absr = r;
+        d->cap_absr = nc;
+    }
+    abs_rec_t *r = (abs_rec_t *)d->absr + d->nabsr++;
+    r->n = a;
+    r->in = *in;
+}
+
+static const lin_t *abs_in(web_doc_t *d, web_node_t *a)
+{
+    for (int i = d->nabsr - 1; i >= 0; i--) if (((abs_rec_t *)d->absr)[i].n == a) return &((abs_rec_t *)d->absr)[i].in;
+    return NULL;
+}
+
 static void layout_abs(L_t *L, web_node_t *cb)
 {
     web_doc_t *d = L->d;
@@ -1226,6 +1279,7 @@ static void layout_abs(L_t *L, web_node_t *cb)
             in.force_h = pbh - t - b - e.m.t - e.m.b;
             if (in.force_h < 0) in.force_h = 0;
         }
+        abs_keep(d, a, &in);
         layout_box(L, a, &in);
         a->lflags |= LF_ABS;
         // auto margins centre it when both sides are set
@@ -1967,6 +2021,14 @@ static float layout_box(L_t *L, web_node_t *n, const lin_t *in)
     if (!replaced && in->force_w < 0) {
         if (s->max_w.kind == LK_LEN && (!s->max_w.pct || in->cbw >= 0)) { float m = lpx(s->max_w, in->cbw) - (bb ? he : 0); if (cw > m) cw = m; }
         if (s->min_w.kind == LK_LEN) { float m = lpx(s->min_w, in->cbw) - (bb ? he : 0); if (cw < m) cw = m; }
+        // max-width: max-content (or fit-content): no wider than what it holds
+        if (s->max_w.kind == LK_CONTENT || s->min_w.kind == LK_CONTENT) {
+            float mn, mx;
+            intrinsic(L, n, &mn, &mx);
+            mx -= e.m.l + e.m.r + he;
+            if (s->max_w.kind == LK_CONTENT && cw > mx) cw = mx;
+            if (s->min_w.kind == LK_CONTENT && cw < mx) cw = mx;
+        }
     }
     if (cw < 0) cw = 0;
     // auto margins in the flow centre a box narrower than its container
@@ -2043,6 +2105,7 @@ static float layout_box(L_t *L, web_node_t *n, const lin_t *in)
         if (n == d->html) { n->x = n->m[3]; n->y = n->m[0]; }
         layout_abs(L, n);
     }
+    if (s->overflow != OV_VISIBLE && n != d->html && n != d->body && !replaced) scroll_box(d, n, &e);
     L->depth--;
     return n->h;
 }
@@ -2081,14 +2144,130 @@ static void extent(web_doc_t *d, web_node_t *n, float ox, float oy, float *maxx,
     }
 }
 
+static uint32_t s_gen;
+
+// ---------------------------------------------------------------- damage (what needs drawing again)
+
+static void grow(float r[4], float x0, float y0, float x1, float y1)
+{
+    if (r[2] <= r[0]) { r[0] = x0; r[1] = y0; r[2] = x1; r[3] = y1; return; }
+    if (x0 < r[0]) r[0] = x0;
+    if (y0 < r[1]) r[1] = y0;
+    if (x1 > r[2]) r[2] = x1;
+    if (y1 > r[3]) r[3] = y1;
+}
+
+// where a box (its border box at x, y in the document) and all it holds are drawn
+static void bounds(web_doc_t *d, web_node_t *n, float x, float y, float r[4], int depth)
+{
+    if (depth > 200 || !n->st) return;
+    grow(r, x, y, x + n->w, y + n->h);
+    if (n->st->overflow != OV_VISIBLE && n != d->html && n != d->body) return;     // it clips the rest
+    for (int32_t f = n->frag_first; f >= 0; f = d->frags[f].next) {
+        frag_t *fr = &d->frags[f];
+        grow(r, x + fr->x, y + fr->y, x + fr->x + fr->w, y + fr->y + fr->h);
+        if (fr->kind == FR_BOX) bounds(d, fr->node, x + fr->node->x + tr_dx(fr->node), y + fr->node->y + tr_dy(fr->node), r, depth + 1);
+    }
+    for (web_node_t *c = n->first; c; c = dom_next(c, n)) {
+        if (c->type != N_ELEM || !(c->lflags & LF_BOX) || c->lc != n || (c->lflags & LF_IN_RUN)) continue;
+        int via_frag = 0;
+        for (int32_t f = n->frag_first; f >= 0; f = d->frags[f].next) if (d->frags[f].node == c && d->frags[f].kind == FR_BOX) { via_frag = 1; break; }
+        if (!via_frag) bounds(d, c, x + c->x + tr_dx(c), y + c->y + tr_dy(c), r, depth + 1);
+    }
+}
+
+void dmg_all(web_doc_t *d) { d->dmg_full = 1; }
+
+void dmg_node(web_doc_t *d, web_node_t *n)
+{
+    if (d->dmg_full) return;
+    if (!d->laid || !n) { d->dmg_full = 1; return; }
+    // inside an <svg>: the picture it makes; an inline element: the block its lines are in
+    web_node_t *svg = NULL;
+    for (web_node_t *p = n; p && p->type == N_ELEM; p = p->parent) if (p->tag == T_svg) svg = p;
+    if (svg) n = svg;
+    if (n->type != N_ELEM) n = n->parent;
+    while (n && n->type == N_ELEM && !(n->lflags & LF_BOX)) n = n->parent;
+    if (!n || n->type != N_ELEM || n == d->html || (!n->lc && n != d->html)) { d->dmg_full = 1; return; }
+    float x, y, r[4] = {0, 0, 0, 0};
+    node_abs_pos(n, &x, &y);
+    bounds(d, n, x, y, r, 0);
+    if (r[2] <= r[0]) return;
+    // focus rings, shadows and anti-aliasing reach a little out; a slider's thumb can be bigger than its track
+    float pad = 4;
+    if (n->tag == T_input) {
+        pad = 16;
+        const style_t *t = n->st_thumb;
+        if (t && t->width.kind == LK_LEN && t->width.px > pad) pad = t->width.px;
+        if (t && t->height.kind == LK_LEN && t->height.px > pad) pad = t->height.px;
+    }
+    grow(d->dmg, r[0] - pad, r[1] - pad, r[2] + pad + 2, r[3] + pad + 2);
+}
+
+// what is inside n changed: the absolutely positioned box around it is laid out again alone, if there
+// is one and the last full layout placed it; else the whole page
+void layout_mark(web_doc_t *d, web_node_t *n)
+{
+    if (!d->laid) return;
+    // what is inside an <svg> is drawn from the elements as they are: the box does not change
+    for (web_node_t *p = n; p && p->type == N_ELEM; p = p->parent) if (p->tag == T_svg) return;
+    for (web_node_t *p = n; p && p->type == N_ELEM; p = p->parent) {
+        if (!(p->lflags & LF_ABS) || !p->st || p->st->position != P_ABSOLUTE) continue;
+        if (!abs_in(d, p)) break;
+        for (int i = 0; i < d->nrelay; i++) if (d->relay[i] == p) return;
+        if (d->nrelay == (int)(sizeof(d->relay) / sizeof(d->relay[0]))) break;
+        d->relay[d->nrelay++] = p;
+        return;
+    }
+    d->laid = 0;
+}
+
+// the boxes layout_mark noted, each laid out again where it was; 0 if that cannot do (one's size or
+// what it covers changed, or it holds a fixed box): then the whole page
+static int relayout_parts(web_doc_t *d)
+{
+    if (d->nfrags > 2 * d->frags_full + 1024 || d->nltext > 2 * d->ltext_full + 8192) return 0;
+    L_t L = {d, (float)d->lay_w, (float)d->lay_h, ++s_gen, 0};
+    for (int i = 0; i < d->nrelay; i++) {
+        web_node_t *a = d->relay[i];
+        int under = 0;
+        for (int j = 0; j < d->nrelay; j++) if (j != i && d->relay[j] != a && dom_is_ancestor(d->relay[j], a)) under = 1;
+        if (under) continue;
+        const lin_t *in = abs_in(d, a);
+        if (!in || !dom_is_ancestor(d->root, a) || !(a->lflags & LF_ABS) || !a->st || a->st->position != P_ABSOLUTE) return 0;
+        for (web_node_t *x = a->first; x; x = dom_next(x, a))
+            if (x->type == N_ELEM && (!x->st || x->st->position == P_FIXED)) return 0;
+        dmg_node(d, a);
+        float x = a->x, y = a->y, w = a->w, h = a->h, mx = 0, my = 0;
+        extent(d, a, -x, -y, &mx, &my, 0);
+        lin_t lin = *in;
+        for (web_node_t *c = a->first; c; c = c->next) reset_flags(c);
+        layout_box(&L, a, &lin);
+        a->x = x; a->y = y;
+        float mx2 = 0, my2 = 0;
+        extent(d, a, -x, -y, &mx2, &my2, 0);
+        // the same size, and what it holds inside it (or reaching as far out as before)
+        if (a->w != w || a->h != h) return 0;
+        if ((mx2 != mx || my2 != my) && (mx > w + 0.5f || my > h + 0.5f || mx2 > w + 0.5f || my2 > h + 0.5f)) return 0;
+        dmg_node(d, a);
+    }
+    d->nrelay = 0;
+    return 1;
+}
+
 int layout_doc(web_doc_t *d, int width, int height)
 {
     if (!d || !d->html) return 0;
     if (d->media_w != width || d->media_h != height) { d->styled = 0; d->media_w = width; d->media_h = height; }
     if (!d->styled) { css_cascade(d); d->laid = 0; }
-    if (d->laid && d->lay_w == width && d->lay_h == height) return d->doc_h;
-    static uint32_t gen;
-    L_t L = {d, (float)width, (float)height, ++gen, 0};
+    else if (d->ndirty) css_restyle(d);
+    if (d->laid && d->lay_w == width && d->lay_h == height) {
+        if (!d->nrelay || relayout_parts(d)) return d->doc_h;
+    }
+    d->nrelay = 0;
+    d->nabsr = 0;
+    d->dmg_full = 1;
+    L_t L = {d, (float)width, (float)height, ++s_gen, 0};
     d->nfrags = 0;
     d->nltext = 0;
     reset_flags(d->root);
@@ -2106,6 +2285,8 @@ int layout_doc(web_doc_t *d, int width, int height)
     d->lay_w = width;
     d->lay_h = height;
     d->laid = 1;
+    d->frags_full = d->nfrags;
+    d->ltext_full = d->nltext;
     return d->doc_h;
 }
 
@@ -2118,6 +2299,7 @@ int node_abs_pos(web_node_t *n, float *x, float *y)
         oy += n->y + tr_dy(n);
         if (!n->lc) break;
         n = n->lc;
+        if (n->lflags & LF_SCROLL) { ox -= n->sx; oy -= n->sy; }
     }
     *x = ox;
     *y = oy;
@@ -2131,5 +2313,5 @@ uint32_t web_background(web_doc_t *d) { return d ? d->bg : 0xFFFFFF; }
 
 void layout_now(web_doc_t *d)
 {
-    if (d && d->lay_w > 0 && (!d->styled || !d->laid)) layout_doc(d, d->lay_w, d->lay_h);
+    if (d && d->lay_w > 0 && (!d->styled || !d->laid || d->ndirty || d->nrelay)) layout_doc(d, d->lay_w, d->lay_h);
 }

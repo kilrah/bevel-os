@@ -28,6 +28,7 @@ web_image_t *web_image_decode(const void *data, int len)
 {
     int w, h, comp;
     if (!data || len <= 0) return NULL;
+    if (svg_sniff(data, len)) return svg_decode(data, len);
     if (!stbi_info_from_memory(data, len, &w, &h, &comp)) return NULL;
     if (w <= 0 || h <= 0 || w > MAX_SIDE || h > MAX_SIDE) return NULL;
     unsigned char *px = stbi_load_from_memory(data, len, &w, &h, &comp, 4);

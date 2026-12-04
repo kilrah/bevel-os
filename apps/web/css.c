@@ -28,7 +28,8 @@
     X(flex_grow, 0) X(flex_shrink, 0) X(flex_basis, 0) X(justify_content, 0) X(align_items, 0) X(align_self, 0) \
     X(align_content, 0) X(order, 0) X(gap, 0) X(row_gap, 0) X(column_gap, 0) X(grid_gap, 0) X(content, 0) \
     X(border_collapse, 1) X(border_spacing, 1) X(word_wrap, 1) X(overflow_wrap, 1) X(word_break, 1) X(cursor, 1) \
-    X(text_wrap, 1) X(place_items, 0) X(place_content, 0) X(text_align_last, 1) X(mask_image, 0) X(mask, 0) X(transform, 0)
+    X(text_wrap, 1) X(place_items, 0) X(place_content, 0) X(text_align_last, 1) X(mask_image, 0) X(mask, 0) X(transform, 0) \
+    X(fill, 1) X(stroke, 1) X(stroke_width, 1) X(appearance, 0) X(pointer_events, 1)
 
 enum {
 #define X(n, inh) PR_##n,
@@ -289,6 +290,7 @@ static sel_t *parse_compound(cur_t *c, uint32_t *spec, uint8_t *pseudo, int *ok)
             if (!name) { *ok = 0; break; }
             any = 1;
             if (!strcmp(name, "before") || !strcmp(name, "after")) { *pseudo = name[0] == 'b' ? PE_BEFORE : PE_AFTER; *spec += 1; continue; }
+            if (elem && (!strcmp(name, "-webkit-slider-thumb") || !strcmp(name, "-moz-range-thumb"))) { *pseudo = PE_THUMB; *spec += 1; continue; }
             if (elem) { *ok = 0; break; }      // ::marker, ::placeholder, ::selection...: not drawn
             x->type = S_PSEUDO;
             *spec += 1 << 8;
@@ -1149,49 +1151,153 @@ static void set_bg_image(ctx_t *c, const char *v)
     if (abs_[0]) c->s->bg_image = ar_strndup(&c->d->ar, abs_, strlen(abs_));
 }
 
+// an angle at p (deg, turn, rad, grad; a bare 0): 1 and the degrees
+static int angle_at(const char **pp, float *deg)
+{
+    const char *p = *pp;
+    while (ws_char(*p)) p++;
+    float v = 0, frac = 0.1f;
+    int sign = 1, any = 0;
+    if (*p == '-') { sign = -1; p++; } else if (*p == '+') p++;
+    while (*p >= '0' && *p <= '9') { v = v * 10 + (*p++ - '0'); any = 1; }
+    if (*p == '.') { p++; while (*p >= '0' && *p <= '9') { v += (*p++ - '0') * frac; frac *= 0.1f; any = 1; } }
+    if (!any) return 0;
+    if (web_strnieq(p, "deg", 3)) p += 3;
+    else if (web_strnieq(p, "turn", 4)) { v *= 360; p += 4; }
+    else if (web_strnieq(p, "grad", 4)) { v *= 0.9f; p += 4; }
+    else if (web_strnieq(p, "rad", 3)) { v *= 57.29578f; p += 3; }
+    else if (v != 0 || ident_char((unsigned char)*p) || *p == '%') return 0;
+    while (ws_char(*p)) p++;
+    *deg = sign * v;
+    *pp = p;
+    return 1;
+}
+
+// a position (at ...): x then y, keywords or lengths
+static void position_at(ctx_t *c, const char *p, const char *end, len_t *x, len_t *y)
+{
+    x->kind = y->kind = LK_LEN;
+    x->px = y->px = 0;
+    x->pct = y->pct = 50;
+    int axis = 0;
+    while (p < end && *p) {
+        while (ws_char(*p)) p++;
+        if (p >= end) break;
+        int k = kw(p, "left|right|top|bottom|center");
+        if (k >= 0) {
+            if (k == 0 || k == 1) { x->px = 0; x->pct = k ? 100 : 0; axis = 1; }
+            else if (k == 2 || k == 3) { y->px = 0; y->pct = k == 3 ? 100 : 0; axis = 1; }
+            else axis++;
+            p = next_word(p);
+            continue;
+        }
+        len_t l;
+        if (!parse_len_at(&p, &c->u, &l)) break;
+        if (axis == 0) *x = l; else *y = l;
+        axis++;
+    }
+}
+
+// background(-image): the first gradient in v (linear, radial or conic, repeating or not)
 static void set_gradient(ctx_t *c, const char *v)
 {
-    const char *g = v;
-    while (*g && !web_strnieq(g, "linear-gradient(", 16)) g++;
-    if (!*g) return;
-    const char *p = g + 16;
     style_t *s = c->s;
-    s->grad_angle = 0;
-    s->grad_n = 0;
-    while (*p && *p != ')') {
+    const char *g = v;
+    int kind = -1, rep = 0;
+    for (; *g; g++) {
+        rep = web_strnieq(g, "repeating-", 10);
+        const char *h = rep ? g + 10 : g;
+        if (web_strnieq(h, "linear-gradient(", 16)) { kind = GR_LINEAR; g = h + 16; break; }
+        if (web_strnieq(h, "radial-gradient(", 16)) { kind = GR_RADIAL; g = h + 16; break; }
+        if (web_strnieq(h, "conic-gradient(", 15)) { kind = GR_CONIC; g = h + 15; break; }
+    }
+    if (kind < 0) return;
+    grad_t *gr = ar_alloc(&c->d->ar, sizeof(grad_t));
+    if (!gr) return;
+    gr->kind = kind;
+    gr->repeating = rep;
+    gr->angle = kind == GR_LINEAR ? 180 : 0;
+    gr->cx.kind = gr->cy.kind = LK_LEN;
+    gr->cx.pct = gr->cy.pct = 50;
+    const char *p = g;
+    for (int arg = 0; *p && *p != ')'; arg++) {
         while (ws_char(*p) || *p == ',') p++;
-        if (web_strnieq(p, "to ", 3)) {
-            p += 3;
-            while (ws_char(*p)) p++;
-            s->grad_angle = web_strnieq(p, "right", 5) ? 1 : web_strnieq(p, "top", 3) ? 2 : web_strnieq(p, "left", 4) ? 3 : 0;
-            while (*p && *p != ',' && *p != ')') p++;
-            continue;
-        }
+        // this argument's end
+        const char *e = p;
+        for (int depth = 0; *e && (depth || (*e != ',' && *e != ')')); e++) { if (*e == '(') depth++; else if (*e == ')') depth--; }
         uint32_t col;
         int k = parse_color_at(p, &col);
-        if (k) {
-            if (col == CURRENT_COLOR) col = s->color;
-            if (s->grad_n < 4) s->grad[s->grad_n++] = col;
-            p += k;
-            while (*p && *p != ',' && *p != ')') { if (*p == '(') { while (*p && *p != ')') p++; } if (*p) p++; }
+        if (!k && arg == 0) {
+            // the shape and direction (a copy of the argument, so that words end where it does)
+            char buf[160];
+            int bl = (int)(e - p) < (int)sizeof(buf) - 1 ? (int)(e - p) : (int)sizeof(buf) - 1;
+            memcpy(buf, p, bl);
+            buf[bl] = 0;
+            const char *q = buf, *qe = buf + bl;
+            p = e;
+            e = qe;
+            while (q < e) {
+                while (ws_char(*q)) q++;
+                if (q >= e) break;
+                float deg;
+                if (web_strnieq(q, "to ", 3)) {
+                    q += 3;
+                    int h = 0, vv = 0;
+                    for (int i = 0; i < 2 && q < e; i++) {
+                        while (ws_char(*q)) q++;
+                        int w = kw(q, "top|right|bottom|left");
+                        if (w == 0) vv = -1; else if (w == 2) vv = 1; else if (w == 1) h = 1; else if (w == 3) h = -1;
+                        q = next_word(q);
+                    }
+                    gr->angle = h == 0 ? (vv < 0 ? 0 : 180) : vv == 0 ? (h > 0 ? 90 : 270) : h > 0 ? (vv < 0 ? 45 : 135) : (vv < 0 ? 315 : 225);
+                } else if (web_strnieq(q, "from ", 5)) {
+                    q += 5;
+                    if (angle_at(&q, &deg)) gr->angle = deg;
+                } else if (web_strnieq(q, "at ", 3)) {
+                    position_at(c, q + 3, e, &gr->cx, &gr->cy);
+                    q = e;
+                } else if (kind == GR_LINEAR && angle_at(&q, &deg)) gr->angle = deg;
+                else {
+                    int w = kw(q, "circle|ellipse|closest-side|closest-corner|farthest-side|farthest-corner|contain|cover");
+                    if (w == 0) gr->circle = 1;
+                    else if (w == 2 || w == 6) gr->size = GS_CLOSEST_SIDE;
+                    else if (w == 3) gr->size = GS_CLOSEST_CORNER;
+                    else if (w == 4) gr->size = GS_FARTHEST_SIDE;
+                    else if (w == 5 || w == 7) gr->size = GS_FARTHEST_CORNER;
+                    q = next_word(q);
+                }
+            }
             continue;
         }
-        // an angle (the first argument), or something we do not follow
-        if (!s->grad_n) {
-            const char *b = p;
-            int sign = *b == '-' ? -1 : 1, deg = 0;
-            if (*b == '-' || *b == '+') b++;
-            while (*b >= '0' && *b <= '9') deg = deg * 10 + (*b++ - '0');
-            if (*b == '.') { b++; while (*b >= '0' && *b <= '9') b++; }
-            if (web_strnieq(b, "deg", 3)) {
-                deg = ((sign * deg % 360) + 360) % 360;
-                s->grad_angle = deg >= 45 && deg < 135 ? 1 : deg >= 135 && deg < 225 ? 0 : deg >= 225 && deg < 315 ? 3 : 2;
-            }
+        if (!k) {
+            // a position alone (a colour hint): taken as a stop of the colour before it
+            p = e;
+            continue;
         }
-        while (*p && *p != ',' && *p != ')') { if (*p == '(') { while (*p && *p != ')') p++; } if (*p) p++; }
+        if (col == CURRENT_COLOR) col = s->color;
+        const char *q = p + k;
+        len_t pos[2];
+        int np = 0;
+        while (q < e && np < 2) {
+            while (ws_char(*q)) q++;
+            if (q >= e) break;
+            float deg;
+            const char *q0 = q;
+            if (kind == GR_CONIC && angle_at(&q, &deg) && q != q0) { pos[np].kind = LK_LEN; pos[np].px = 0; pos[np].pct = deg / 3.6f; np++; continue; }
+            if (!parse_len_at(&q, &c->u, &pos[np]) || q == q0) break;
+            np++;
+        }
+        for (int i = 0; i < (np ? np : 1) && gr->n < GRAD_STOPS; i++) {
+            gr->col[gr->n] = col;
+            if (np) gr->pos[gr->n] = pos[i]; else gr->pos[gr->n].kind = LK_AUTO;
+            gr->n++;
+        }
+        p = e;
     }
-    s->has_grad = s->grad_n >= 2;
-    if (s->grad_n == 1) { s->bg_color = s->grad[0]; s->has_grad = 0; }
+    if (gr->n == 1) { s->bg_color = gr->col[0]; return; }
+    if (gr->n < 2) return;
+    s->grad = gr;
+    s->has_grad = 1;
 }
 
 static void set_border_side(ctx_t *c, int side, const char *v)
@@ -1473,9 +1579,9 @@ static void apply(ctx_t *c, int prop, const char *v)
     case PR_inset: if (four(v, &c->u, q)) memcpy(s->inset, q, sizeof(q)); break;
     case PR_width: if (parse_len(v, &c->u, &l) && l.kind != LK_NONE) s->width = l; break;
     case PR_height: if (parse_len(v, &c->u, &l) && l.kind != LK_NONE) s->height = l; break;
-    case PR_min_width: if (parse_len(v, &c->u, &l)) { if (l.kind != LK_LEN) l.px = l.pct = 0, l.kind = LK_LEN; s->min_w = l; } break;
+    case PR_min_width: if (parse_len(v, &c->u, &l)) { if (l.kind != LK_LEN && l.kind != LK_CONTENT) l.px = l.pct = 0, l.kind = LK_LEN; s->min_w = l; } break;
     case PR_min_height: if (parse_len(v, &c->u, &l)) { if (l.kind != LK_LEN) l.px = l.pct = 0, l.kind = LK_LEN; s->min_h = l; } break;
-    case PR_max_width: if (parse_len(v, &c->u, &l)) { if (l.kind == LK_AUTO || l.kind == LK_CONTENT) l.kind = LK_NONE; s->max_w = l; } break;
+    case PR_max_width: if (parse_len(v, &c->u, &l)) { if (l.kind == LK_AUTO) l.kind = LK_NONE; s->max_w = l; } break;
     case PR_max_height: if (parse_len(v, &c->u, &l)) { if (l.kind == LK_AUTO || l.kind == LK_CONTENT) l.kind = LK_NONE; s->max_h = l; } break;
     case PR_margin: if (four(v, &c->u, q)) memcpy(s->margin, q, sizeof(q)); break;
     case PR_margin_top: case PR_margin_block_start: if (parse_len(v, &c->u, &l)) s->margin[0] = l; break;
@@ -1670,14 +1776,26 @@ static void apply(ctx_t *c, int prop, const char *v)
     case PR_overflow: case PR_overflow_x: case PR_overflow_y:
         if ((k = kw(v, "visible|hidden|auto|scroll|clip|overlay")) >= 0) {
             int o = k == 5 ? OV_AUTO : k;
-            // the two axes are kept as one: clipping on either clips
+            // the two axes are kept as one: clipping on either clips; which ones scroll is apart
             if (prop == PR_overflow || o != OV_VISIBLE) s->overflow = o;
             else if (prop == PR_overflow_y) s->overflow = o;
+            int sc = o == OV_AUTO || o == OV_SCROLL, bits = prop == PR_overflow ? 3 : prop == PR_overflow_x ? 1 : 2;
+            s->ov_scroll = sc ? s->ov_scroll | bits : s->ov_scroll & ~bits;
+            if (s->overflow == OV_VISIBLE) s->ov_scroll = 0;
         }
         break;
     case PR_opacity: { int pct; const char *p = v; float o = num_at(&p, &pct); if (p != v) s->opacity = pct ? o / 100 : o; break; }
     case PR_z_index: if (kw(v, "auto") >= 0) s->z_auto = 1; else { s->z_index = atoi(v); s->z_auto = 0; } break;
     case PR_transform: transform(c, v); break;
+    case PR_fill: case PR_stroke: {
+        uint32_t *to = prop == PR_fill ? &s->fill : &s->stroke;
+        if (kw(v, "none") >= 0) *to = 0;
+        else if (!parse_color_at(v, to)) break;
+        s->svg_own |= prop == PR_fill ? 1 : 2;
+        break;
+    }
+    case PR_stroke_width: if (parse_len(v, &c->u, &l) && l.kind == LK_LEN) { s->stroke_w = l.px; s->svg_own |= 4; } break;
+    case PR_appearance: s->appearance_none = kw(v, "none") >= 0; break;
     case PR_list_style: case PR_list_style_type: case PR_list_style_position:
         for (const char *p = v; *p; p = next_word(p)) {
             k = kw(p, "disc|circle|square|decimal|lower-alpha|upper-alpha|lower-roman|upper-roman|none|decimal-leading-zero|lower-latin|upper-latin");
@@ -1761,6 +1879,7 @@ static void apply(ctx_t *c, int prop, const char *v)
     case PR_word_wrap: case PR_overflow_wrap: if ((k = kw(v, "normal|break-word|anywhere")) >= 0) s->word_break = k > 0; break;
     case PR_word_break: if ((k = kw(v, "normal|break-all|keep-all|break-word")) >= 0) s->word_break = k == 1 || k == 3; break;
     case PR_cursor: s->pointer = kw(v, "pointer") >= 0; break;
+    case PR_pointer_events: s->no_pointer = kw(v, "none") >= 0; break;
     case PR_mask_image: case PR_mask: s->masked = kw(v, "none") < 0; break;
     }
 }
@@ -1792,8 +1911,8 @@ static void copy_prop(style_t *s, const style_t *f, int prop)
     case PR_border_top_color: case PR_border_right_color: case PR_border_bottom_color: case PR_border_left_color:
         s->border_color[prop - PR_border_top_color] = f->border_color[prop - PR_border_top_color]; break;
     case PR_color: s->color = f->color; break;
-    case PR_background: case PR_background_color: s->bg_color = f->bg_color; if (prop == PR_background) { s->bg_image = f->bg_image; s->has_grad = f->has_grad; } break;
-    case PR_background_image: s->bg_image = f->bg_image; s->has_grad = f->has_grad; memcpy(s->grad, f->grad, sizeof(s->grad)); s->grad_n = f->grad_n; break;
+    case PR_background: case PR_background_color: s->bg_color = f->bg_color; if (prop == PR_background) { s->bg_image = f->bg_image; s->has_grad = f->has_grad; s->grad = f->grad; } break;
+    case PR_background_image: s->bg_image = f->bg_image; s->has_grad = f->has_grad; s->grad = f->grad; break;
     case PR_font: s->font_size = f->font_size; s->font_weight = f->font_weight; s->font_italic = f->font_italic;
         s->font_face = f->font_face; s->line_height = f->line_height; s->font_family = f->font_family; break;
     case PR_font_family: s->font_face = f->font_face; s->font_family = f->font_family; break;
@@ -1807,9 +1926,14 @@ static void copy_prop(style_t *s, const style_t *f, int prop)
     case PR_white_space: s->white_space = f->white_space; break;
     case PR_vertical_align: s->vertical_align = f->vertical_align; break;
     case PR_visibility: s->visibility = f->visibility; break;
-    case PR_overflow: case PR_overflow_x: case PR_overflow_y: s->overflow = f->overflow; break;
+    case PR_overflow: case PR_overflow_x: case PR_overflow_y: s->overflow = f->overflow; s->ov_scroll = f->ov_scroll; break;
     case PR_opacity: s->opacity = f->opacity; break;
     case PR_transform: s->tr = f->tr; s->tr_x = f->tr_x; s->tr_y = f->tr_y; break;
+    case PR_fill: s->fill = f->fill; s->svg_own |= 1; break;
+    case PR_stroke: s->stroke = f->stroke; s->svg_own |= 2; break;
+    case PR_stroke_width: s->stroke_w = f->stroke_w; s->svg_own |= 4; break;
+    case PR_appearance: s->appearance_none = f->appearance_none; break;
+    case PR_pointer_events: s->no_pointer = f->no_pointer; break;
     case PR_list_style: case PR_list_style_type: s->list_style = f->list_style; break;
     case PR_flex_direction: s->flex_dir = f->flex_dir; break;
     case PR_flex_grow: s->flex_grow = f->flex_grow; break;
@@ -1965,6 +2089,8 @@ static void init_style(style_t *s)
     s->align_self = JC_AUTO;
     s->align_content = JC_STRETCH;
     s->bg_x.kind = s->bg_y.kind = LK_LEN;
+    s->fill = 0xFF000000u;
+    s->stroke_w = 1;
 }
 
 static void inherit_style(style_t *s, const style_t *p)
@@ -1987,8 +2113,13 @@ static void inherit_style(style_t *s, const style_t *p)
     s->border_spacing = p->border_spacing;
     s->word_break = p->word_break;
     s->pointer = p->pointer;
+    s->no_pointer = p->no_pointer;
     s->decoration = p->decoration;      // (propagated to the text inside, as browsers draw it)
     s->vars = p->vars;
+    s->fill = p->fill;
+    s->stroke = p->stroke;
+    s->stroke_w = p->stroke_w;
+    s->svg_inh = p->svg_own | p->svg_inh;
 }
 
 // presentational attributes (bgcolor, align, width...) as declarations
@@ -2073,6 +2204,9 @@ typedef struct {
     match_t *m; int nm, capm;
     float root_font;
     const char *last_media; int last_media_ok;
+    int sib;                // some rule has a + or ~: a change can restyle the elements after it
+    int count;              // elements styled
+    int again;              // a restyle (css_restyle): new styles are copied over the old ones
 } cascade_t;
 
 static void add_match(cascade_t *C, const decl_t *decls, int n, uint32_t spec, uint32_t order, int level)
@@ -2188,6 +2322,8 @@ static void compute(cascade_t *C, web_node_t *e, style_t *s, const style_t *pare
         if (s->border_style[i] == BS_NONE || s->border_style[i] == BS_HIDDEN) s->border_w[i] = 0;
     }
     if (s->bg_color == CURRENT_COLOR) s->bg_color = s->color;
+    if (s->fill == CURRENT_COLOR) s->fill = s->color;
+    if (s->stroke == CURRENT_COLOR) s->stroke = s->color;
     if (s->position == P_ABSOLUTE || s->position == P_FIXED || s->float_ != FL_NONE || e == d->html) {
         // these are blocks, whatever their display says
         if (s->position == P_ABSOLUTE || s->position == P_FIXED) s->float_ = FL_NONE;
@@ -2221,16 +2357,81 @@ static int parse_inline_style(web_doc_t *d, web_node_t *e, decl_t **out)
     return n;
 }
 
+// lengths with their padding bytes zeroed (copies through temporaries leave anything there)
+static void norm_len(len_t *l, int n)
+{
+    for (int i = 0; i < n; i++) {
+        float px = l[i].px, pct = l[i].pct;
+        uint8_t k = l[i].kind;
+        memset(&l[i], 0, sizeof(len_t));
+        l[i].px = px; l[i].pct = pct; l[i].kind = k;
+    }
+}
+
+// what only painting reads, cleared: two styles the same but for that need no new layout
+static void paint_only(style_t *s)
+{
+    norm_len(s->margin, 4); norm_len(s->padding, 4); norm_len(s->inset, 4);
+    norm_len(&s->width, 1); norm_len(&s->height, 1); norm_len(&s->min_w, 1); norm_len(&s->min_h, 1);
+    norm_len(&s->max_w, 1); norm_len(&s->max_h, 1); norm_len(&s->flex_basis, 1); norm_len(&s->vert_len, 1);
+    s->color = 0;
+    s->bg_color = s->bg_color >> 24 ? 1 : 0;        // an inline element with a background is laid out with its own box
+    memset(s->border_color, 0, sizeof(s->border_color));
+    s->bg_repeat = s->bg_size = 0;
+    memset(&s->bg_w, 0, sizeof(len_t)); memset(&s->bg_h, 0, sizeof(len_t));
+    memset(&s->bg_x, 0, sizeof(len_t)); memset(&s->bg_y, 0, sizeof(len_t));
+    s->bg_image = NULL; s->grad = NULL; s->content = NULL; s->font_family = NULL; s->vars = NULL;
+    s->masked = s->no_pointer = s->appearance_none = s->decoration = s->visibility = s->pointer = 0;
+    s->opacity = s->radius = 0;
+    s->z_index = 0; s->z_auto = 0;
+    s->tr = 0;
+    memset(&s->tr_x, 0, sizeof(len_t)); memset(&s->tr_y, 0, sizeof(len_t));
+    s->fill = s->stroke = 0; s->stroke_w = 0; s->svg_own = s->svg_inh = 0;
+}
+
+static int str_same(const char *a, const char *b) { return a == b || (a && b && !strcmp(a, b)); }
+
+static int layout_same(const style_t *a, const style_t *b)
+{
+    if (!a || !b) return a == b;
+    if (!str_same(a->content, b->content) || !str_same(a->font_family, b->font_family)) return 0;
+    style_t x, y;
+    memcpy(&x, a, sizeof(x));
+    memcpy(&y, b, sizeof(y));
+    paint_only(&x);
+    paint_only(&y);
+    return !memcmp(&x, &y, sizeof(x));
+}
+
+// a restyled element's new style into its old one's place (what the layout points at), noting whether the layout needs doing again
+static style_t *keep_place(cascade_t *C, web_node_t *e, style_t *old, style_t *now)
+{
+    // (the box itself moved or changed size: what holds it is laid out again)
+    if (!old || !now) { if (old != now) layout_mark(C->d, e->parent); return now; }
+    if (!layout_same(old, now)) layout_mark(C->d, e->parent);
+    memcpy(old, now, sizeof(style_t));
+    return old;
+}
+
 static void cascade_node(cascade_t *C, web_node_t *e, const style_t *parent)
 {
     web_doc_t *d = C->d;
+    C->count++;
+    style_t *old = e->st, *old_b = e->st_before, *old_a = e->st_after, *old_t = e->st_thumb;
     e->st = ar_alloc(&d->ar, sizeof(style_t));      // the style arena of this pass (css_cascade)
     if (!e->st) return;
     decl_t *inl = NULL;
     int ninl = parse_inline_style(d, e, &inl);
     compute(C, e, e->st, parent, 0, inl, ninl);
     if (e->tag == T_noscript && d->scripting) e->st->display = D_NONE;     // the page's scripts run
-    e->st_before = e->st_after = NULL;
+    e->st_before = e->st_after = e->st_thumb = NULL;
+    if (e->st->display != D_NONE && e->tag == T_input && web_strieq(dom_attr(e, "type") ? dom_attr(e, "type") : "", "range")) {
+        collect(C, e, PE_THUMB);
+        if (C->nm) {
+            style_t *ps = ar_alloc(&d->ar, sizeof(style_t));
+            if (ps) { compute(C, e, ps, e->st, PE_THUMB, NULL, 0); e->st_thumb = ps; }
+        }
+    }
     if (e->st->display != D_NONE) {
         for (int pe = PE_BEFORE; pe <= PE_AFTER; pe++) {
             collect(C, e, pe);
@@ -2244,11 +2445,26 @@ static void cascade_node(cascade_t *C, web_node_t *e, const style_t *parent)
             if (pe == PE_BEFORE) e->st_before = ps; else e->st_after = ps;
         }
     }
+    if (C->again) {
+        e->st = keep_place(C, e, old, e->st);
+        e->st_before = keep_place(C, e, old_b, e->st_before);
+        e->st_after = keep_place(C, e, old_a, e->st_after);
+        e->st_thumb = keep_place(C, e, old_t, e->st_thumb);
+    }
     for (web_node_t *ch = e->first; ch; ch = ch->next)
         if (ch->type == N_ELEM) cascade_node(C, ch, e->st);
 }
 
 static void cascade_all(web_doc_t *d);
+static void cascade_end(cascade_t *C);
+
+void css_free_cache(web_doc_t *d)
+{
+    if (!d->cas) return;
+    cascade_end(d->cas);
+    free(d->cas);
+    d->cas = NULL;
+}
 
 // Everything a pass allocates (the styles, a style attribute's declarations, custom properties) goes
 // into the style arena, which the next pass frees: scripts that restyle the page often do not make it
@@ -2256,12 +2472,66 @@ static void cascade_all(web_doc_t *d);
 // when they are put back.
 void css_cascade(web_doc_t *d)
 {
+    css_free_cache(d);
+    d->ndirty = 0;
+    d->restyled = 0;
+    d->dmg_full = 1;
     ar_free(&d->sar);
     arena_t keep = d->ar;
     d->ar = d->sar;
     cascade_all(d);
     d->sar = d->ar;
     d->ar = keep;
+}
+
+static void page_bg(web_doc_t *d)
+{
+    // the page's background: the root's, else the body's
+    uint32_t bg = 0;
+    if (d->html && d->html->st) bg = d->html->st->bg_color;
+    if (!(bg >> 24) && d->body && d->body->st) bg = d->body->st->bg_color;
+    d->bg = (bg >> 24) ? bg & 0xFFFFFF : 0xFFFFFF;
+}
+
+static void restyle_tree(cascade_t *C, web_node_t *n)
+{
+    const style_t *p = n->parent && n->parent->type == N_ELEM ? n->parent->st : NULL;
+    cascade_node(C, n, p);
+}
+
+// Styles again for what changed since the last pass (dom_restyle): each changed element's subtree, from
+// its parent's style, and the elements after it when the sheets have sibling selectors. The new styles
+// go into the style arena with the old; when that has grown by about the page's size, a full pass.
+void css_restyle(web_doc_t *d)
+{
+    cascade_t *C = d->cas;
+    if (!C || d->restyled > d->styled_nodes + 64) { css_cascade(d); return; }
+    arena_t keep = d->ar;
+    d->ar = d->sar;
+    C->count = 0;
+    C->again = 1;
+    if (d->html && d->html->st) C->root_font = d->html->st->font_size;
+    for (int i = 0; i < d->ndirty; i++) {
+        web_node_t *n = d->dirty[i];
+        if (!dom_is_ancestor(d->root, n)) continue;     // taken out since
+        int under = 0;                                  // below another one: done with it
+        for (int j = 0; j < d->ndirty && !under; j++)
+            if (j != i && d->dirty[j] != n && dom_is_ancestor(d->dirty[j], n) && dom_is_ancestor(d->root, d->dirty[j])) under = 1;
+        if (under) continue;
+        // drawn again where it was and where it is (the same place, unless a transform moved it)
+        dmg_node(d, n);
+        if (C->sib) for (web_node_t *x = n->next; x; x = x->next) if (x->type == N_ELEM) dmg_node(d, x);
+        restyle_tree(C, n);
+        if (C->sib) for (web_node_t *x = n->next; x; x = x->next) if (x->type == N_ELEM) restyle_tree(C, x);
+        dmg_node(d, n);
+        if (C->sib) for (web_node_t *x = n->next; x; x = x->next) if (x->type == N_ELEM) dmg_node(d, x);
+    }
+    d->ndirty = 0;
+    d->restyled += C->count;
+    C->again = 0;
+    d->sar = d->ar;
+    d->ar = keep;
+    page_bg(d);
 }
 
 // a rule into the cascade's index: its @media is settled here, once per pass (not for every element)
@@ -2271,6 +2541,7 @@ static void cascade_index(cascade_t *C, rule_t *r)
         if (r->media != C->last_media) { C->last_media = r->media; C->last_media_ok = eval_media(C->d, r->media); }
         if (!C->last_media_ok) return;
     }
+    for (const sel_t *s = r->sel; s; s = s->left) if (s->comb == '+' || s->comb == '~') C->sib = 1;
     if (!r->pseudo) { index_rule(&C->ix, r); return; }
     if (!C->ixp.b) {
         C->ixp.size = C->ix.size;
@@ -2350,16 +2621,14 @@ static const style_t *style_alone(web_doc_t *d, web_node_t *n)
 
 static void cascade_all(web_doc_t *d)
 {
-    cascade_t C;
-    if (!cascade_begin(d, &C)) return;
+    cascade_t *C = malloc(sizeof(cascade_t));
+    if (!C) return;
+    if (!cascade_begin(d, C)) { free(C); return; }
     for (web_node_t *e = d->root->first; e; e = e->next)
-        if (e->type == N_ELEM) cascade_node(&C, e, NULL);
-    cascade_end(&C);
-    // the page's background: the root's, else the body's
-    uint32_t bg = 0;
-    if (d->html && d->html->st) bg = d->html->st->bg_color;
-    if (!(bg >> 24) && d->body && d->body->st) bg = d->body->st->bg_color;
-    d->bg = (bg >> 24) ? bg & 0xFFFFFF : 0xFFFFFF;
+        if (e->type == N_ELEM) cascade_node(C, e, NULL);
+    d->styled_nodes = C->count;
+    d->cas = C;             // kept for restyles until the next full pass
+    page_bg(d);
     d->styled = 1;
 }
 
@@ -2411,7 +2680,7 @@ const char web_ua_css[] =
     "button,input[type=submit],input[type=button],input[type=reset]{border:2px outset #ccc;background-color:#e6e6e6;"
     "padding:1px 6px;text-align:center}"
     "input[type=checkbox],input[type=radio]{border:none;padding:0;margin:3px 3px 3px 4px;background-color:transparent}"
-    "input[type=image]{border:none;padding:0}"
+    "input[type=image]{border:none;padding:0}input[type=range]{border:none;padding:0;margin:2px;background-color:transparent}"
     "textarea{white-space:pre-wrap;vertical-align:text-bottom;font-family:monospace}"
     "summary{display:block}details:not([open])>:not(summary){display:none}"
     "ruby{display:inline}rt{font-size:50%}"
@@ -2437,6 +2706,7 @@ void css_computed(web_doc_t *d, web_node_t *n, const char *prop, char *buf, int 
     if (size < 2) return;
     // sizes need the layout (the caller saw to it); the rest only this element's style
     int sized = !strcmp(prop, "width") || !strcmp(prop, "height");
+    if (d->styled && d->ndirty) css_restyle(d);
     const style_t *s = sized || (d->styled && n->st) ? n->st : style_alone(d, n);
     if (!s) return;
     if (prop[0] == '-' && prop[1] == '-') {

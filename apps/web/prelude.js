@@ -610,24 +610,37 @@ class Element extends Node {
     get offsetParent() { return this === document.body ? null : this.parentElement || null; }
     get offsetTop() { const r = $.rect(this), p = this.offsetParent, pr = p && $.rect(p); return r ? r[1] - (pr ? pr[1] : 0) : 0; }
     get offsetLeft() { const r = $.rect(this), p = this.offsetParent, pr = p && $.rect(p); return r ? r[0] - (pr ? pr[0] : 0) : 0; }
-    get clientWidth() { if (this._isRoot()) return $.view()[2]; const r = $.rect(this); return r ? r[2] : 0; }
-    get clientHeight() { if (this === document.documentElement) return $.view()[3]; const r = $.rect(this); return r ? r[3] : 0; }
+    get clientWidth() { if (this._isRoot()) return $.view()[2]; const s = $.scroll(this); if (s) return s[4]; const r = $.rect(this); return r ? r[2] : 0; }
+    get clientHeight() { if (this === document.documentElement) return $.view()[3]; const s = $.scroll(this); if (s) return s[5]; const r = $.rect(this); return r ? r[3] : 0; }
     get clientTop() { return 0; }
     get clientLeft() { return 0; }
-    get scrollWidth() { if (this._isRoot()) return Math.max($.view()[4], $.view()[2]); return this.offsetWidth; }
-    get scrollHeight() { if (this._isRoot()) return Math.max($.view()[5], $.view()[3]); return this.offsetHeight; }
-    get scrollTop() { return this._isRoot() ? $.view()[1] : 0; }
-    set scrollTop(v) { if (this._isRoot()) $.scrollTo($.view()[0], +v || 0); }
-    get scrollLeft() { return this._isRoot() ? $.view()[0] : 0; }
-    set scrollLeft(v) { if (this._isRoot()) $.scrollTo(+v || 0, $.view()[1]); }
-    scrollTo(x, y) { if (this._isRoot()) g.scrollTo(x, y); }
+    get scrollWidth() { if (this._isRoot()) return Math.max($.view()[4], $.view()[2]); const s = $.scroll(this); return s ? s[2] : this.offsetWidth; }
+    get scrollHeight() { if (this._isRoot()) return Math.max($.view()[5], $.view()[3]); const s = $.scroll(this); return s ? s[3] : this.offsetHeight; }
+    get scrollTop() { if (this._isRoot()) return $.view()[1]; const s = $.scroll(this); return s ? s[1] : 0; }
+    set scrollTop(v) { if (this._isRoot()) $.scrollTo($.view()[0], +v || 0); else { const s = $.scroll(this); if (s) $.setScroll(this, s[0], +v || 0); } }
+    get scrollLeft() { if (this._isRoot()) return $.view()[0]; const s = $.scroll(this); return s ? s[0] : 0; }
+    set scrollLeft(v) { if (this._isRoot()) $.scrollTo(+v || 0, $.view()[1]); else { const s = $.scroll(this); if (s) $.setScroll(this, +v || 0, s[1]); } }
+    scrollTo(x, y) {
+        if (this._isRoot()) { g.scrollTo(x, y); return; }
+        const s = $.scroll(this);
+        if (!s) return;
+        if (x && typeof x === 'object') { y = x.top; x = x.left; }
+        $.setScroll(this, x === undefined ? s[0] : +x || 0, y === undefined ? s[1] : +y || 0);
+    }
     scroll(x, y) { this.scrollTo(x, y); }
-    scrollBy(x, y) { if (this._isRoot()) g.scrollBy(x, y); }
+    scrollBy(x, y) {
+        if (this._isRoot()) { g.scrollBy(x, y); return; }
+        const s = $.scroll(this);
+        if (!s) return;
+        if (x && typeof x === 'object') { y = x.top; x = x.left; }
+        $.setScroll(this, s[0] + (+x || 0), s[1] + (+y || 0));
+    }
     scrollIntoView(arg) {
+        const block = arg && typeof arg === 'object' ? arg.block : arg === false ? 'end' : 'start';
+        $.intoView(this, block === 'center' ? 1 : block === 'end' ? 2 : block === 'nearest' ? 3 : 0);
         const r = $.rect(this), v = $.view();
         if (!r) return;
         let y = r[1];
-        const block = arg && typeof arg === 'object' ? arg.block : arg === false ? 'end' : 'start';
         if (block === 'center') y -= (v[3] - r[3]) / 2;
         else if (block === 'end') y -= v[3] - r[3];
         else if (block === 'nearest') { if (r[1] >= v[1] && r[1] + r[3] <= v[1] + v[3]) return; if (r[1] > v[1]) y -= v[3] - r[3]; }
@@ -1521,14 +1534,20 @@ return {
     dispatch(t, type, extra) {
         let ev;
         switch (type) {
-        case 'click': case 'mousedown': case 'mouseup': case 'dblclick': {
-            const r = $.rect(t), v = $.view();
-            const x = r ? r[0] - v[0] + r[2] / 2 : 0, y = r ? r[1] - v[1] + r[3] / 2 : 0;
-            ev = new (type === 'click' ? PointerEvent : MouseEvent)(type, {bubbles: true, cancelable: true, clientX: x, clientY: y, pageX: x + v[0], pageY: y + v[1], buttons: type === 'mousedown' ? 1 : 0, detail: 1});
-            if (type !== 'click') {
-                const p = new PointerEvent(type === 'mousedown' ? 'pointerdown' : 'pointerup', {bubbles: true, cancelable: true, clientX: x, clientY: y});
+        case 'click': case 'mousedown': case 'mouseup': case 'mousemove': case 'dblclick': {
+            // where: the pointer's place in the page ("x,y" from the engine), or the element's middle
+            const v = $.view();
+            let x, y;
+            if (extra) { const i = extra.indexOf(','); x = +extra.slice(0, i) - v[0]; y = +extra.slice(i + 1) - v[1]; }
+            else { const r = $.rect(t); x = r ? r[0] - v[0] + r[2] / 2 : 0; y = r ? r[1] - v[1] + r[3] / 2 : 0; }
+            const buttons = type === 'mousedown' || type === 'mousemove' ? 1 : 0;
+            ev = new (type === 'click' ? PointerEvent : MouseEvent)(type, {bubbles: true, cancelable: true, clientX: x, clientY: y, pageX: x + v[0], pageY: y + v[1], buttons, detail: 1});
+            if (type !== 'click' && type !== 'dblclick') {
+                const p = new PointerEvent(type === 'mousedown' ? 'pointerdown' : type === 'mouseup' ? 'pointerup' : 'pointermove',
+                                           {bubbles: true, cancelable: true, clientX: x, clientY: y, pageX: x + v[0], pageY: y + v[1], buttons, pointerId: 1, pointerType: 'mouse', isPrimary: true});
                 p.isTrusted = true;
                 dispatchOn(t, p);
+                if (p.defaultPrevented) ev.preventDefault();
             }
             break;
         }
@@ -1538,7 +1557,8 @@ return {
                                           keyCode: KEY[key] || (key.length === 1 ? key.toUpperCase().charCodeAt(0) : code), ctrlKey: !!(mods & 1), shiftKey: !!(mods & 2), altKey: !!(mods & 4)});
             break;
         }
-        case 'input': ev = new InputEvent(type, {bubbles: true, inputType: 'insertText'}); break;
+        case 'input': ev = new InputEvent(type, {bubbles: true, inputType: extra || 'insertText'}); break;
+        case 'change': ev = new Event(type, {bubbles: true}); break;
         case 'submit': ev = new Event(type, {bubbles: true, cancelable: true}); break;
         case 'focus': case 'blur': ev = new FocusEvent(type, {}); break;
         case 'load': case 'error': ev = new Event(type, {}); break;

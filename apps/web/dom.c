@@ -796,6 +796,39 @@ void dom_changed(web_doc_t *d)
     d->changed = 1;
 }
 
+void dom_restyle_paint(web_doc_t *d, web_node_t *n)
+{
+    d->changed = 1;
+    if (!d->styled) return;
+    if (n && n->type != N_ELEM && n->type != N_DOC) n = n->parent;
+    if (!n || !dom_is_ancestor(d->root, n)) return;     // out of the page: styled when it is put in
+    if (n->type != N_ELEM) { d->styled = 0; return; }
+    for (int i = 0; i < d->ndirty; i++) if (d->dirty[i] == n) return;
+    if (d->ndirty == DIRTY_MAX) { d->styled = 0; return; }
+    d->dirty[d->ndirty++] = n;
+}
+
+void dom_restyle(web_doc_t *d, web_node_t *n)
+{
+    layout_mark(d, n && n->type != N_ELEM ? n->parent : n);
+    dom_restyle_paint(d, n);
+}
+
+static int in_svg(const web_node_t *n)
+{
+    for (; n && n->type == N_ELEM; n = n->parent) if (n->tag == T_svg) return 1;
+    return 0;
+}
+
+// an attribute changed: the ones that matter only through the styles (which see what the layout needs)
+void dom_restyle_attr(web_doc_t *d, web_node_t *n, const char *name)
+{
+    if (!strcmp(name, "class") || !strcmp(name, "style") || !strcmp(name, "id") || !strncmp(name, "data-", 5) ||
+        !strncmp(name, "aria-", 5)) dom_restyle_paint(d, n);
+    else if (n->parent && n->parent->type == N_ELEM && in_svg(n->parent)) dom_restyle_paint(d, n);
+    else { d->laid = 0; dom_restyle_paint(d, n); }      // (colspan, src, a button's value: more than its inside)
+}
+
 void dom_detach(web_node_t *c)
 {
     web_node_t *p = c->parent;
@@ -818,7 +851,7 @@ void dom_insert(web_doc_t *d, web_node_t *p, web_node_t *c, web_node_t *before)
         if (before->prev) before->prev->next = c; else p->first = c;
         before->prev = c;
     }
-    dom_changed(d);
+    dom_restyle(d, p);
     if (d->js && dom_is_ancestor(d->root, c))
         for (web_node_t *x = c; x; x = dom_next(x, c))
             if (x->type == N_ELEM && x->tag == T_script && !(x->jsf & (JSF_RUN | JSF_QUEUED))) js_script_inserted(d, x);
@@ -830,7 +863,7 @@ void dom_remove_attr(web_doc_t *d, web_node_t *n, const char *name)
         if (!strcmp((*pp)->name, name)) { *pp = (*pp)->next; break; }
     if (!strcmp(name, "id")) n->id = NULL;
     else if (!strcmp(name, "class")) n->cls = NULL;
-    dom_changed(d);
+    dom_restyle_attr(d, n, name);
 }
 
 web_node_t *dom_clone(web_doc_t *d, const web_node_t *n, int deep)
@@ -1190,6 +1223,9 @@ void web_free(web_doc_t *d)
     free(d->inline_sheet.rules);
     free(d->frags);
     free(d->ltext);
+    free(d->ed_buf);
+    css_free_cache(d);
+    free(d->absr);
     ar_free(&d->sar);
     ar_free(&d->ar);
     s_mem -= sizeof(web_doc_t);

@@ -80,31 +80,231 @@ static void fill_round(P_t *P, float fx, float fy, float fw, float fh, float r, 
     }
 }
 
-static void fill_gradient(P_t *P, float fx, float fy, float fw, float fh, const style_t *s, float r)
+// how much of the pixel centred at (px, py) a rectangle with rounded corners (radius r) covers, 0..1
+static inline float round_cov(float px, float py, float x0, float y0, float x1, float y1, float r)
 {
-    int n = s->grad_n;
-    if (n < 2) return;
-    int vertical = s->grad_angle == 0 || s->grad_angle == 2;
-    int len = (int)(vertical ? fh : fw);
-    if (len <= 0) return;
-    for (int i = 0; i < len; i++) {
-        float t = (float)i / (len > 1 ? len - 1 : 1);
-        if (s->grad_angle == 2 || s->grad_angle == 3) t = 1 - t;
-        float seg = t * (n - 1);
-        int k = (int)seg;
-        if (k >= n - 1) k = n - 2;
-        float u = seg - k;
-        uint32_t a = s->grad[k], b = s->grad[k + 1];
-        uint32_t c = 0;
-        for (int sh = 0; sh < 32; sh += 8) {
-            int ca = (a >> sh) & 255, cb = (b >> sh) & 255;
-            c |= (uint32_t)(int)(ca + (cb - ca) * u) << sh;
-        }
-        if (vertical) {
-            if (r > 0 && (i < r || i > len - r)) fill_round(P, fx, fy + i, fw, 1, 0, c);
-            else fill(P, fx, fy + i, fw, 1, c);
-        } else fill(P, fx + i, fy, 1, fh, c);
+    if (r <= 0.5f) return 1;
+    float cx = px < x0 + r ? x0 + r : px > x1 - r ? x1 - r : px;
+    float cy = py < y0 + r ? y0 + r : py > y1 - r ? y1 - r : py;
+    float dx = px - cx, dy = py - cy;
+    if (dx == 0 && dy == 0) return 1;
+    float c = r + 0.5f - sqrtf(dx * dx + dy * dy);
+    return c < 0 ? 0 : c > 1 ? 1 : c;
+}
+
+static float glen(len_t l, float ref) { return l.px + l.pct * ref / 100; }
+
+static uint32_t mix(uint32_t a, uint32_t b, float u)
+{
+    // a transparent end takes the other's colour, so the colour does not go dark as it fades
+    if (!(a >> 24)) a = b & 0xFFFFFF;
+    if (!(b >> 24)) b = a & 0xFFFFFF;
+    uint32_t c = 0;
+    for (int sh = 0; sh < 32; sh += 8) {
+        int ca = (a >> sh) & 255, cb = (b >> sh) & 255;
+        c |= (uint32_t)(int)(ca + (cb - ca) * u + 0.5f) << sh;
     }
+    return c;
+}
+
+// A gradient over a box (rounded by r): linear at any angle, radial, conic, repeating or not. Worked
+// out per row (grad_row) into colours and coverage, which are then blended onto the page; big boxes
+// (a colour wheel) are kept worked out, as painting them again is most of a page's painting time.
+typedef struct {
+    float fx, fy, fw, fh, r;
+    int kind, repeating;
+    float cx, cy, dx, dy, ilen, irx, iry, lo, span, scale, turn0;
+    uint16_t c565[256];
+    uint8_t a[256];
+} gpaint_t;
+
+static int grad_setup(gpaint_t *G, float fx, float fy, float fw, float fh, const grad_t *g, float r)
+{
+    if (!g || g->n < 2 || fw < 1 || fh < 1) return 0;
+    if (r > fw / 2) r = fw / 2;
+    if (r > fh / 2) r = fh / 2;
+    G->fx = fx; G->fy = fy; G->fw = fw; G->fh = fh; G->r = r;
+    G->kind = g->kind; G->repeating = g->repeating;
+    // the gradient's geometry, and its length for the stops' positions
+    float cx = fx + glen(g->cx, fw), cy = fy + glen(g->cy, fh), len = 1, dx = 0, dy = 0, rx = 1, ry = 1;
+    if (g->kind == GR_LINEAR) {
+        float a = g->angle * 0.01745329f;
+        dx = w_sin(a); dy = -w_cos(a);
+        len = fabsf(fw * dx) + fabsf(fh * dy);
+        if (len < 1) len = 1;
+        cx = fx + fw / 2; cy = fy + fh / 2;
+    } else if (g->kind == GR_RADIAL) {
+        float l = cx - fx, rt = fx + fw - cx, t = cy - fy, b = fy + fh - cy;
+        float hx = g->size == GS_CLOSEST_SIDE || g->size == GS_CLOSEST_CORNER ? fminf_(l, rt) : fmaxf_(l, rt);
+        float hy = g->size == GS_CLOSEST_SIDE || g->size == GS_CLOSEST_CORNER ? fminf_(t, b) : fmaxf_(t, b);
+        if (g->circle) {
+            float k = g->size == GS_CLOSEST_SIDE ? fminf_(hx, hy) : g->size == GS_FARTHEST_SIDE ? fmaxf_(hx, hy) : sqrtf(hx * hx + hy * hy);
+            rx = ry = k;
+        } else if (g->size == GS_CLOSEST_SIDE || g->size == GS_FARTHEST_SIDE) { rx = hx; ry = hy; }
+        else { rx = hx * 1.41421f; ry = hy * 1.41421f; }
+        if (rx < 0.5f) rx = 0.5f;
+        if (ry < 0.5f) ry = 0.5f;
+        len = rx;
+    }
+    // the stops along it (0..1), the ones with no place spread between their neighbours
+    float pos[GRAD_STOPS];
+    int n = g->n;
+    for (int i = 0; i < n; i++) pos[i] = g->pos[i].kind == LK_AUTO ? -1e9f : glen(g->pos[i], g->kind == GR_CONIC ? 1 : len) / (g->kind == GR_CONIC ? 1 : len);
+    if (g->kind == GR_CONIC) for (int i = 0; i < n; i++) if (pos[i] > -1e8f) pos[i] = g->pos[i].pct / 100;
+    if (pos[0] < -1e8f) pos[0] = 0;
+    if (pos[n - 1] < -1e8f) pos[n - 1] = 1;
+    for (int i = 1; i < n; i++) if (pos[i] > -1e8f && pos[i] < pos[i - 1]) pos[i] = pos[i - 1];
+    for (int i = 1; i < n - 1; i++) {
+        if (pos[i] > -1e8f) continue;
+        int j = i;
+        while (pos[j] < -1e8f) j++;
+        for (int k = i; k < j; k++) pos[k] = pos[i - 1] + (pos[j] - pos[i - 1]) * (k - i + 1) / (j - i + 1);
+    }
+    // its colours, in a table over [lo, hi]
+    float lo = g->repeating ? pos[0] : fminf_(0, pos[0]), hi = g->repeating ? pos[n - 1] : fmaxf_(1, pos[n - 1]);
+    if (hi - lo < 1e-4f) { lo = 0; hi = 1; }
+    for (int i = 0, k = 0; i < 256; i++) {
+        float t = lo + (hi - lo) * i / 255;
+        uint32_t c;
+        while (k < n - 1 && t > pos[k + 1]) k++;
+        if (t <= pos[0]) c = g->col[0];
+        else if (k >= n - 1) c = g->col[n - 1];
+        else { float sp = pos[k + 1] - pos[k]; c = sp > 1e-6f ? mix(g->col[k], g->col[k + 1], (t - pos[k]) / sp) : g->col[k + 1]; }
+        G->c565[i] = to565(c);
+        G->a[i] = (uint8_t)(c >> 24);
+    }
+    G->cx = cx; G->cy = cy; G->dx = dx; G->dy = dy;
+    G->ilen = 1 / len; G->irx = 1 / rx; G->iry = 1 / ry;
+    G->lo = lo; G->span = hi - lo; G->scale = 255 / (hi - lo);
+    G->turn0 = g->angle / 360;
+    G->turn0 -= (float)(int)G->turn0;
+    return 1;
+}
+
+// one row's pixels x0..x1 (frame coordinates): colours and how much they cover (255: all, else 0..254
+// as blend() takes it)
+static void grad_row(const gpaint_t *G, int y, int x0, int x1, uint16_t *col, uint8_t *cov)
+{
+    float py = y + 0.5f, fx = G->fx, fy = G->fy, fw = G->fw, fh = G->fh, r = G->r;
+    memset(cov, 0, x1 - x0);
+    // with rounded corners: the pixels of this row the box covers, and those it covers wholly
+    int xa = x0, xb = x1;
+    float in0 = -1e9f, in1 = 1e9f;
+    if (r > 0.5f) {
+        float ccy = py < fy + r ? fy + r : py > fy + fh - r ? fy + fh - r : py, ddy = fabsf(py - ccy);
+        if (ddy >= r + 0.5f) return;
+        float ho = sqrtf((r + 0.5f) * (r + 0.5f) - ddy * ddy);
+        int oa = (int)web_floor(fx + r - ho), ob = (int)web_ceil(fx + fw - r + ho);
+        if (oa > xa) xa = oa;
+        if (ob < xb) xb = ob;
+        if (ddy < r - 0.5f) {
+            float hi_ = sqrtf((r - 0.5f) * (r - 0.5f) - ddy * ddy);
+            in0 = fx + r - hi_ + 0.5f; in1 = fx + fw - r + hi_ - 0.5f;
+        } else in0 = 1e9f, in1 = -1e9f;
+    }
+    float cx = G->cx, cy = G->cy, ry_ = (py - cy) * G->iry, ry2 = ry_ * ry_, ly = (py - cy) * G->dy;
+    for (int x = xa; x < xb; x++) {
+        float px = x + 0.5f, t;
+        if (G->kind == GR_LINEAR) t = ((px - cx) * G->dx + ly) * G->ilen + 0.5f;
+        else if (G->kind == GR_RADIAL) { float u = (px - cx) * G->irx; t = sqrtf(u * u + ry2); }
+        else { t = w_turns(px - cx, cy - py) - G->turn0; if (t < 0) t += 1; else if (t >= 1) t -= 1; }
+        if (G->repeating) { float q = (t - G->lo) / G->span; int k = (int)q; if (q < k) k--; t -= G->span * k; }
+        int i = (int)((t - G->lo) * G->scale + 0.5f);
+        i = i < 0 ? 0 : i > 255 ? 255 : i;
+        int a = G->a[i];
+        if (!a) continue;
+        if (px < in0 || px > in1) {
+            float c = round_cov(px, py, fx, fy, fx + fw, fy + fh, r);
+            if (c <= 0) continue;
+            a = (int)(c * (a + 1));
+        } else a++;
+        col[x - x0] = G->c565[i];
+        cov[x - x0] = a >= 256 ? 255 : a > 254 ? 254 : (uint8_t)a;
+    }
+}
+
+static void blend_row(uint16_t *row, const uint16_t *col, const uint8_t *cov, int n)
+{
+    for (int i = 0; i < n; i++) {
+        int a = cov[i];
+        if (!a) continue;
+        row[i] = a == 255 ? col[i] : blend(row[i], col[i], a);
+    }
+}
+
+// the big ones kept: the gradient, the box's size and where it falls within a pixel decide the picture
+typedef struct {
+    grad_t g;
+    float sx, sy, fw, fh, r;        // (sx, sy: the box's place within a pixel)
+    int w, h;
+    uint16_t *col;
+    uint8_t *cov;
+    uint32_t used;
+} gcache_t;
+#define GCACHE_N 6
+#define GCACHE_MIN (96 * 96)        // smaller boxes are painted each time
+#define GCACHE_MAX (520 * 520)
+static gcache_t s_gc[GCACHE_N];
+static uint32_t s_gc_clock;
+
+static gcache_t *gcache_get(const gpaint_t *G, const grad_t *g, int bx, int by, int w, int h)
+{
+    float sx = G->fx - bx, sy = G->fy - by;
+    gcache_t *e = NULL, *old = &s_gc[0];
+    for (int i = 0; i < GCACHE_N; i++) {
+        gcache_t *x = &s_gc[i];
+        if (x->col && x->w == w && x->h == h && x->sx == sx && x->sy == sy && x->fw == G->fw && x->fh == G->fh &&
+            x->r == G->r && !memcmp(&x->g, g, sizeof(grad_t))) { e = x; break; }
+        if (!x->col || x->used < old->used) old = x;
+    }
+    if (!e) {
+        e = old;
+        free(e->col);
+        free(e->cov);
+        e->col = malloc((size_t)w * h * 2);
+        e->cov = malloc((size_t)w * h);
+        if (!e->col || !e->cov) { free(e->col); free(e->cov); e->col = NULL; e->cov = NULL; return NULL; }
+        memcpy(&e->g, g, sizeof(grad_t));
+        e->sx = sx; e->sy = sy; e->fw = G->fw; e->fh = G->fh; e->r = G->r; e->w = w; e->h = h;
+        // worked out with the box at (sx, sy): the same pixels wherever it is moved by whole pixels
+        gpaint_t at = *G;
+        at.cx -= bx; at.cy -= by; at.fx = sx; at.fy = sy;
+        for (int y = 0; y < h; y++) grad_row(&at, y, 0, w, e->col + (size_t)y * w, e->cov + (size_t)y * w);
+    }
+    e->used = ++s_gc_clock;
+    return e;
+}
+
+static void fill_gradient(P_t *P, float fx, float fy, float fw, float fh, const grad_t *g, float r)
+{
+    gpaint_t G;
+    if (!grad_setup(&G, fx, fy, fw, fh, g, r)) return;
+    int bx = (int)web_floor(fx + 0.5f), by = (int)web_floor(fy + 0.5f);
+    int bw = (int)web_floor(fx + fw + 0.5f) - bx, bh = (int)web_floor(fy + fh + 0.5f) - by;
+    int x0 = bx, y0 = by, x1 = bx + bw, y1 = by + bh;
+    if (x0 < P->cx0) x0 = P->cx0;
+    if (y0 < P->cy0) y0 = P->cy0;
+    if (x1 > P->cx1) x1 = P->cx1;
+    if (y1 > P->cy1) y1 = P->cy1;
+    if (x0 >= x1 || y0 >= y1) return;
+    if (bw > 0 && bh > 0 && bw * bh >= GCACHE_MIN && bw * bh <= GCACHE_MAX) {
+        gcache_t *e = gcache_get(&G, g, bx, by, bw, bh);
+        if (e) {
+            for (int y = y0; y < y1; y++) {
+                size_t o = (size_t)(y - by) * e->w + (x0 - bx);
+                blend_row(P->fb + y * P->stride + x0, e->col + o, e->cov + o, x1 - x0);
+            }
+            return;
+        }
+    }
+    uint16_t col[256];
+    uint8_t cov[256];
+    for (int y = y0; y < y1; y++)
+        for (int x = x0; x < x1; x += 256) {
+            int n = x1 - x > 256 ? 256 : x1 - x;
+            grad_row(&G, y, x, x + n, col, cov);
+            blend_row(P->fb + y * P->stride + x, col, cov, n);
+        }
 }
 
 static void draw_image(P_t *P, const web_image_t *img, float fx, float fy, float fw, float fh)
@@ -333,6 +533,223 @@ const char *web_control_value(web_doc_t *d, web_node_t *n)
     return v ? v : "";
 }
 
+// where a range slider's value is between its min and max, 0..1
+static float range_pos(const web_node_t *n)
+{
+    const char *v = dom_attr(n, "value"), *mn = dom_attr(n, "min"), *mx = dom_attr(n, "max");
+    float lo = mn ? (float)atof(mn) : 0, hi = mx ? (float)atof(mx) : 100, val = n->value ? (float)atof(n->value) : v ? (float)atof(v) : (lo + hi) / 2;
+    float k = hi > lo ? (val - lo) / (hi - lo) : 0;
+    return k < 0 ? 0 : k > 1 ? 1 : k;
+}
+
+// ---------------------------------------------------------------- text fields
+
+static float field_lh(const style_t *s) { return s->line_height >= 0 ? s->line_height : -s->line_height * s->font_size; }
+
+// what a field shows: its text, or bullets for a password (one per character); *map: the caret's byte
+// offset in it for the value's offset 'caret'
+static const char *field_shown(const web_node_t *n, const char *v, char *buf, int size, int caret, int *map)
+{
+    if (n->tag != T_input || !web_strieq(input_type(n), "password")) { *map = caret; return v; }
+    int k = 0, m = 0;
+    for (int i = 0; v[i] && k < size - 4; i++) {
+        if (i == caret) m = k;
+        if (((unsigned char)v[i] & 0xC0) != 0x80) { memcpy(buf + k, "\xE2\x80\xA2", 3); k += 3; }
+    }
+    if (caret >= (int)strlen(v)) m = k;
+    buf[k] = 0;
+    *map = m;
+    return buf;
+}
+
+// a text field or text area: its text, scrolled to show the caret when it has the focus
+static void paint_field(P_t *P, web_node_t *n, float x0, float y0, float cw, float ch)
+{
+    web_doc_t *d = P->d;
+    const style_t *s = n->st;
+    font_t *f = font_of(s);
+    int sc[4] = {P->cx0, P->cy0, P->cx1, P->cy1};
+    if (x0 > P->cx0) P->cx0 = (int)x0;
+    if (y0 > P->cy0) P->cy0 = (int)y0;
+    if (x0 + cw < P->cx1) P->cx1 = (int)(x0 + cw + 0.5f);
+    if (y0 + ch < P->cy1) P->cy1 = (int)(y0 + ch + 0.5f);
+    int editing = d->focus == n && dom_text_field(n);
+    const char *v = web_control_value(d, n);
+    uint32_t color = s->color;
+    float asc = font_ascent(f), desc = font_descent(f);
+    if (!*v) {
+        const char *ph = dom_attr(n, "placeholder");
+        if (ph && *ph) {
+            float y = n->tag == T_textarea ? y0 + asc : y0 + (ch - asc - desc) / 2 + asc;
+            font_draw(f, P->fb, P->stride, P->cx0, P->cy0, P->cx1, P->cy1, x0, (int)(y + 0.5f), ph, strlen(ph), 0xFF757575u, 0);
+        }
+        if (editing) fill(P, x0, n->tag == T_textarea ? y0 : y0 + (ch - asc - desc) / 2, 1, asc + desc, color);
+        P->cx0 = sc[0]; P->cy0 = sc[1]; P->cx1 = sc[2]; P->cy1 = sc[3];
+        return;
+    }
+    char buf[800];
+    int caret = d->caret > (int)strlen(v) ? (int)strlen(v) : d->caret, cm;
+    const char *t = field_shown(n, v, buf, sizeof(buf), caret, &cm);
+    uint32_t sel_bg = 0xFF3390FFu;
+    if (n->tag != T_textarea) {
+        float tw = font_width(f, t, strlen(t)), base = y0 + (ch - asc - desc) / 2 + asc, scroll = 0;
+        if (editing) {
+            float cx = font_width(f, t, cm);
+            scroll = d->ed_scroll;
+            if (cx - scroll > cw - 1) scroll = cx - (cw - 1);
+            if (cx - scroll < 0) scroll = cx;
+            if (tw > cw && tw - scroll < cw - 1) scroll = tw - (cw - 1);
+            if (tw <= cw - 1) scroll = 0;
+            d->ed_scroll = scroll;
+            if (d->sel_all) { fill(P, x0 - scroll, base - asc, tw, asc + desc, sel_bg); color = 0xFFFFFFFFu; }
+        }
+        font_draw(f, P->fb, P->stride, P->cx0, P->cy0, P->cx1, P->cy1, x0 - scroll, (int)(base + 0.5f), t, strlen(t), color, 0);
+        if (editing && !d->sel_all) fill(P, x0 - scroll + font_width(f, t, cm), base - asc, 1, asc + desc, s->color);
+    } else {
+        float lh = field_lh(s), scroll = 0;
+        if (editing) {
+            // the caret's line
+            int line = 0;
+            for (int i = 0; i < caret; i++) line += v[i] == '\n';
+            scroll = d->ed_scroll;
+            if (line * lh - scroll < 0) scroll = line * lh;
+            if ((line + 1) * lh - scroll > ch) scroll = (line + 1) * lh - ch;
+            if (scroll < 0) scroll = 0;
+            d->ed_scroll = scroll;
+        }
+        float y = y0 + asc - scroll;
+        const char *p = t;
+        while (*p && y < y0 + ch + lh) {
+            const char *e = strchr(p, '\n');
+            int len = e ? (int)(e - p) : (int)strlen(p);
+            if (y > y0 - lh) {
+                if (editing && d->sel_all) fill(P, x0, y - asc, font_width(f, p, len) + 3, lh, sel_bg);
+                font_draw(f, P->fb, P->stride, P->cx0, P->cy0, P->cx1, P->cy1, x0, (int)y, p, len, editing && d->sel_all ? 0xFFFFFFFFu : color, 0);
+            }
+            if (editing && !d->sel_all && cm >= p - t && cm <= p - t + len)
+                fill(P, x0 + font_width(f, p, cm - (int)(p - t)), y - asc, 1, asc + desc, s->color);
+            y += lh;
+            if (!e) break;
+            p = e + 1;
+            if (!*p && editing && !d->sel_all && cm == p - t) fill(P, x0, y - asc, 1, asc + desc, s->color);   // after a last line break
+        }
+    }
+    P->cx0 = sc[0]; P->cy0 = sc[1]; P->cx1 = sc[2]; P->cy1 = sc[3];
+}
+
+int field_caret_at(web_doc_t *d, web_node_t *n, float x, float y)
+{
+    int rx, ry, rw, rh;
+    const style_t *s = n->st;
+    if (!s || !web_rect(d, n, &rx, &ry, &rw, &rh)) return 0;
+    float x0 = rx + s->border_w[3] + s->padding[3].px, y0 = ry + s->border_w[0] + s->padding[0].px;
+    font_t *f = font_of(s);
+    const char *v = web_control_value(d, n);
+    float scroll = d->focus == n ? d->ed_scroll : 0;
+    const char *line = v;
+    if (n->tag == T_textarea) {
+        int want = (int)((y - y0 + scroll) / field_lh(s));
+        for (int i = 0; i < want; i++) { const char *e = strchr(line, '\n'); if (!e) break; line = e + 1; }
+    }
+    const char *end = strchr(line, '\n');
+    int len = end && n->tag == T_textarea ? (int)(end - line) : (int)strlen(line);
+    float rel = x - x0 + (n->tag == T_textarea ? 0 : scroll);
+    int pw = n->tag == T_input && web_strieq(input_type(n), "password");
+    float acc = 0;
+    int i = 0;
+    while (i < len) {
+        int j = i + 1;
+        while (j < len && ((unsigned char)line[j] & 0xC0) == 0x80) j++;
+        float cwid = pw ? font_width(f, "\xE2\x80\xA2", 3) : font_width(f, line + i, j - i);
+        if (acc + cwid / 2 > rel) break;
+        acc += cwid;
+        i = j;
+    }
+    return (int)(line - v) + i;
+}
+
+// ---------------------------------------------------------------- an open list
+
+int popup_geom(web_doc_t *d, float *x, float *y, float *w, float *h, float *ih, int *first, int *shown)
+{
+    web_node_t *sel = d->popup;
+    int rx, ry, rw, rh;
+    if (!sel || !sel->st || !d->popup_n || !web_rect(d, sel, &rx, &ry, &rw, &rh)) return 0;
+    font_t *f = font_of(sel->st);
+    *ih = web_floor(font_ascent(f) + font_descent(f) + 6);
+    float wide = (float)rw;
+    for (web_node_t *o = sel->first; o; o = dom_next(o, sel)) {
+        if (o->type != N_ELEM || o->tag != T_option) continue;
+        char t[160];
+        dom_text_content(o, t, sizeof(t));
+        float tw = font_width(f, t, strlen(t)) + 16;
+        if (tw > wide) wide = tw;
+    }
+    int vh = d->lay_h > 0 ? d->lay_h : 600, vw = d->lay_w > 0 ? d->lay_w : 800;
+    float top = (float)d->view_y, bot = (float)(d->view_y + vh);
+    float below = bot - (ry + rh) - 2, above = ry - top - 2;
+    int n = d->popup_n < 12 ? d->popup_n : 12;
+    if (n * *ih + 4 > below && above > below) {
+        int fit = (int)((above - 4) / *ih);
+        if (n > fit) n = fit;
+        if (n < 1) n = 1;
+        *y = ry - n * *ih - 4;
+    } else {
+        int fit = (int)((below - 4) / *ih);
+        if (n > fit) n = fit;
+        if (n < 1) n = 1;
+        *y = (float)(ry + rh);
+    }
+    *x = (float)rx;
+    if (wide > vw - 4) wide = (float)(vw - 4);
+    if (*x + wide > d->view_x + vw - 2) *x = d->view_x + vw - 2 - wide;
+    if (*x < d->view_x + 2) *x = (float)(d->view_x + 2);
+    *w = wide;
+    *h = n * *ih + 4;
+    if (d->popup_top > d->popup_n - n) d->popup_top = d->popup_n - n;
+    if (d->popup_top < 0) d->popup_top = 0;
+    *first = d->popup_top;
+    *shown = n;
+    return 1;
+}
+
+static void paint_popup(P_t *P)
+{
+    web_doc_t *d = P->d;
+    float x, y, w, h, ih;
+    int first, shown;
+    if (!popup_geom(d, &x, &y, &w, &h, &ih, &first, &shown)) return;
+    x += P->ox; y += P->oy;
+    fill(P, x + 2, y + 2, w, h, 0x40000000u);            // a shadow
+    fill(P, x, y, w, h, 0xFF767676u);
+    fill(P, x + 1, y + 1, w - 2, h - 2, 0xFFFFFFFFu);
+    font_t *f = font_of(d->popup->st);
+    int i = 0;
+    int sc[4] = {P->cx0, P->cy0, P->cx1, P->cy1};
+    if (x + 1 > P->cx0) P->cx0 = (int)(x + 1);
+    if (x + w - 1 < P->cx1) P->cx1 = (int)(x + w - 1);
+    char tmp[4];
+    int chosen = web_select_options(d, d->popup, tmp, sizeof(tmp));
+    for (web_node_t *o = d->popup->first; o; o = dom_next(o, d->popup)) {
+        if (o->type != N_ELEM || o->tag != T_option) continue;
+        if (i >= first && i < first + shown) {
+            float iy = y + 2 + (i - first) * ih;
+            uint32_t c = dom_attr(o, "disabled") ? 0xFF999999u : 0xFF000000u;
+            if (i == d->popup_hover) { fill(P, x + 1, iy, w - 2, ih, 0xFF1A73E8u); c = 0xFFFFFFFFu; }
+            else if (i == chosen) fill(P, x + 1, iy, w - 2, ih, 0xFFE3ECFAu);
+            char t[160];
+            dom_text_content(o, t, sizeof(t));
+            font_draw(f, P->fb, P->stride, P->cx0, P->cy0, P->cx1, P->cy1, x + 6, (int)(iy + 3 + font_ascent(f) + 0.5f), t, strlen(t), c, 0);
+        }
+        i++;
+    }
+    P->cx0 = sc[0]; P->cy0 = sc[1]; P->cx1 = sc[2]; P->cy1 = sc[3];
+    if (d->popup_n > shown) {           // where the list is scrolled to
+        float th = (h - 4) * shown / d->popup_n, ty = y + 2 + (h - 4 - th) * first / (d->popup_n - shown);
+        fill_round(P, x + w - 6, ty, 4, th, 2, 0x80808080u);
+    }
+}
+
 static void paint_control(P_t *P, web_node_t *n, float bx, float by)
 {
     const style_t *s = n->st;
@@ -360,13 +777,23 @@ static void paint_control(P_t *P, web_node_t *n, float bx, float by)
             return;
         }
         if (web_strieq(t, "range")) {
-            fill_round(P, bx, by + n->h / 2 - 2, n->w, 4, 2, 0xFFCCCCCCu);
-            const char *v = dom_attr(n, "value"), *mn = dom_attr(n, "min"), *mx = dom_attr(n, "max");
-            float lo = mn ? (float)atof(mn) : 0, hi = mx ? (float)atof(mx) : 100, val = n->value ? (float)atof(n->value) : v ? (float)atof(v) : (lo + hi) / 2;
-            float k = hi > lo ? (val - lo) / (hi - lo) : 0;
-            if (k < 0) k = 0;
-            if (k > 1) k = 1;
-            fill_round(P, bx + k * (n->w - 14), by + n->h / 2 - 7, 14, 14, 7, 0xFF0075FFu);
+            float k = range_pos(n);
+            const style_t *th = n->st_thumb;
+            if (s->appearance_none && th) {
+                // the page's own thumb (its track is the page's too: the input's background, or boxes under it)
+                float tw = th->width.kind == LK_LEN ? th->width.px : 16, thh = th->height.kind == LK_LEN ? th->height.px : 16;
+                if (th->box_sizing != 1) { tw += th->border_w[1] + th->border_w[3]; thh += th->border_w[0] + th->border_w[2]; }
+                float tx = x0 + k * (cw - tw), ty = y0 + (ch - thh) / 2;
+                float r = th->radius > tw / 2 ? tw / 2 : th->radius;
+                if (th->border_w[0] > 0 && (th->border_color[0] >> 24)) {
+                    fill_round(P, tx, ty, tw, thh, r, th->border_color[0]);
+                    float b = th->border_w[0];
+                    fill_round(P, tx + b, ty + b, tw - 2 * b, thh - 2 * b, r - b, th->bg_color >> 24 ? th->bg_color : 0xFFFFFFFFu);
+                } else fill_round(P, tx, ty, tw, thh, r, th->bg_color >> 24 ? th->bg_color : 0xFFDDDDDDu);
+                return;
+            }
+            if (!s->appearance_none) fill_round(P, x0, y0 + ch / 2 - 2, cw, 4, 2, 0xFFCCCCCCu);
+            fill_round(P, x0 + k * (cw - 14), y0 + ch / 2 - 7, 14, 14, 7, 0xFF0075FFu);
             return;
         }
         if (web_strieq(t, "color")) {
@@ -381,26 +808,13 @@ static void paint_control(P_t *P, web_node_t *n, float bx, float by)
             return;
         }
         int button = web_strieq(t, "submit") || web_strieq(t, "button") || web_strieq(t, "reset");
+        if (!button) { paint_field(P, n, x0, y0, cw, ch); return; }
         const char *v = web_control_value(P->d, n);
-        if (button && !dom_attr(n, "value")) v = web_strieq(t, "reset") ? "Reset" : web_strieq(t, "submit") ? "Submit" : "";
-        char shown[256];
-        uint32_t color = s->color;
-        if (!*v && !button) {
-            const char *ph = dom_attr(n, "placeholder");
-            if (ph) { v = ph; color = 0xFF757575u; }
-        } else if (web_strieq(t, "password")) {
-            int k = 0;
-            for (const char *p = v; *p && k < 60; p++) if (((unsigned char)*p & 0xC0) != 0x80) { memcpy(shown + k, "\xE2\x80\xA2", 3); k += 3; }
-            shown[k] = 0;
-            v = shown;
-        }
+        if (!dom_attr(n, "value")) v = web_strieq(t, "reset") ? "Reset" : web_strieq(t, "submit") ? "Submit" : "";
         if (x0 > P->cx0) P->cx0 = (int)x0;
         if (x0 + cw < P->cx1) P->cx1 = (int)(x0 + cw);
         float tw = font_width(f, v, strlen(v));
-        float tx = button ? x0 + (cw - tw) / 2 : x0;
-        // a long value shows its end, as when typing
-        if (!button && tw > cw && n == P->d->focus) tx = x0 + cw - tw;
-        font_draw(f, P->fb, P->stride, P->cx0, P->cy0, P->cx1, P->cy1, tx, (int)(base + 0.5f), v, strlen(v), color, 0);
+        font_draw(f, P->fb, P->stride, P->cx0, P->cy0, P->cx1, P->cy1, x0 + (cw - tw) / 2, (int)(base + 0.5f), v, strlen(v), s->color, 0);
         P->cx0 = sc[0]; P->cx1 = sc[2];
         return;
     }
@@ -417,25 +831,7 @@ static void paint_control(P_t *P, web_node_t *n, float bx, float by)
         for (int i = 0; i < 4; i++) fill(P, ax + i, ay + i, 8 - 2 * i, 1, s->color);
         return;
     }
-    if (n->tag == T_textarea) {
-        const char *v = web_control_value(P->d, n);
-        if (x0 > P->cx0) P->cx0 = (int)x0;
-        if (y0 > P->cy0) P->cy0 = (int)y0;
-        if (x0 + cw < P->cx1) P->cx1 = (int)(x0 + cw);
-        if (y0 + ch < P->cy1) P->cy1 = (int)(y0 + ch);
-        float lh = s->line_height >= 0 ? s->line_height : -s->line_height * s->font_size;
-        float y = y0 + font_ascent(f);
-        const char *p = v;
-        while (*p && y < y0 + ch + lh) {
-            const char *e = strchr(p, '\n');
-            int len = e ? (int)(e - p) : (int)strlen(p);
-            font_draw(f, P->fb, P->stride, P->cx0, P->cy0, P->cx1, P->cy1, x0, (int)y, p, len, s->color, 0);
-            y += lh;
-            p += len + (e ? 1 : 0);
-        }
-        P->cx0 = sc[0]; P->cy0 = sc[1]; P->cx1 = sc[2]; P->cy1 = sc[3];
-        return;
-    }
+    if (n->tag == T_textarea) { paint_field(P, n, x0, y0, cw, ch); return; }
     if (n->tag == T_progress || n->tag == T_meter) {
         const char *v = dom_attr(n, "value"), *mx = dom_attr(n, "max");
         float k = v ? (float)atof(v) / (mx ? (float)atof(mx) : 1) : 0;
@@ -519,7 +915,8 @@ static void paint_frags(P_t *P, web_node_t *n, float bx, float by, int depth)
             continue;
         }
         if (f->kind == FR_SPACER) continue;
-        if (fy > P->cy1 || fy + f->h < P->cy0 || fx > P->cx1 || fx + f->w < P->cx0) continue;
+        // (glyphs can reach a little past their fragment: a part of the page painted alone must match)
+        if (fy > P->cy1 + 4 || fy + f->h < P->cy0 - 4 || fx > P->cx1 + 6 || fx + f->w < P->cx0 - 6) continue;
         const style_t *s = f->st;
         if (!s || s->visibility) continue;
         draw_text(P, s, fx, fy + f->base, d->ltext + f->off, f->len, s->color);
@@ -527,6 +924,24 @@ static void paint_frags(P_t *P, web_node_t *n, float bx, float by, int depth)
 }
 
 static int z_of(const web_node_t *n) { return n->st->z_auto ? 0 : n->st->z_index; }
+
+// a scroll box whose content is larger than it is: thin bars at its edges showing where it is scrolled to
+static void scroll_bars(P_t *P, const web_node_t *n, float bx, float by)
+{
+    const style_t *s = n->st;
+    float iw = n->w - s->border_w[1] - s->border_w[3], ih = n->h - s->border_w[0] - s->border_w[2];
+    float x0 = bx + s->border_w[3], y0 = by + s->border_w[0];
+    float cw = n->scw - s->border_w[1] - s->border_w[3], ch = n->sch - s->border_w[0] - s->border_w[2];
+    uint32_t c = 0x80808080u;
+    if ((s->ov_scroll & 2) && ch > ih + 1 && ih > 12) {
+        float th = ih * ih / ch, ty = y0 + n->sy * (ih - (th < 10 ? 10 : th)) / (ch - ih);
+        fill_round(P, x0 + iw - 5, ty, 4, th < 10 ? 10 : th, 2, c);
+    }
+    if ((s->ov_scroll & 1) && cw > iw + 1 && iw > 12) {
+        float tw = iw * iw / cw, tx = x0 + n->sx * (iw - (tw < 10 ? 10 : tw)) / (cw - iw);
+        fill_round(P, tx, y0 + ih - 5, tw < 10 ? 10 : tw, 4, 2, c);
+    }
+}
 
 static void paint_box(P_t *P, web_node_t *n, float bx, float by, int depth)
 {
@@ -548,7 +963,7 @@ static void paint_box(P_t *P, web_node_t *n, float bx, float by, int depth)
         }
         if (s->masked) bgc = 0;
         if (bgc >> 24) fill_round(P, bx, by, n->w, n->h, s->radius, bgc);
-        if (s->has_grad) fill_gradient(P, bx, by, n->w, n->h, s, s->radius);
+        if (s->has_grad) fill_gradient(P, bx, by, n->w, n->h, s->grad, s->radius);
         if (s->bg_image && !s->masked) {
             web_image_t *img = image_for(d, s->bg_image);
             if (img) draw_bg_image(P, s, img, bx, by, n->w, n->h);
@@ -572,6 +987,11 @@ static void paint_box(P_t *P, web_node_t *n, float bx, float by, int depth)
                     P->cx1 = sc2;
                 }
             }
+        } else if (n->tag == T_svg) {
+            canvas_t cv = {P->fb, P->stride, P->cx0, P->cy0, P->cx1, P->cy1};
+            svg_paint(d, n, &cv, bx + s->border_w[3] + s->padding[3].px, by + s->border_w[0] + s->padding[0].px,
+                      n->w - s->border_w[1] - s->border_w[3] - s->padding[1].px - s->padding[3].px,
+                      n->h - s->border_w[0] - s->border_w[2] - s->padding[0].px - s->padding[2].px);
         } else paint_control(P, n, bx, by);
         if (d->focus == n) {
             uint32_t c = 0xFF1A73E8u;
@@ -581,6 +1001,7 @@ static void paint_box(P_t *P, web_node_t *n, float bx, float by, int depth)
         return;
     }
     int sc[4] = {P->cx0, P->cy0, P->cx1, P->cy1};
+    float ox = bx, oy = by;     // the border box; bx, by become where what it holds goes (scrolled)
     if (s->overflow != OV_VISIBLE && n != d->html && n != d->body) {
         float x0 = bx + s->border_w[3], y0 = by + s->border_w[0];
         float x1 = bx + n->w - s->border_w[1], y1 = by + n->h - s->border_w[2];
@@ -589,7 +1010,14 @@ static void paint_box(P_t *P, web_node_t *n, float bx, float by, int depth)
         if (x1 < P->cx1) P->cx1 = (int)(x1 + 0.5f);
         if (y1 < P->cy1) P->cy1 = (int)(y1 + 0.5f);
         if (P->cx0 >= P->cx1 || P->cy0 >= P->cy1) { P->cx0 = sc[0]; P->cy0 = sc[1]; P->cx1 = sc[2]; P->cy1 = sc[3]; return; }
+        if (n->lflags & LF_SCROLL) { bx -= n->sx; by -= n->sy; }
     }
+    // the positioned boxes it contains, by z-index: those below zero go under everything else
+    web_node_t *list[64];
+    int k = 0, kneg = 0;
+    for (web_node_t *a = n->abs_first; a && k < 64; a = a->abs_next) list[k++] = a;
+    for (int i = 1; i < k; i++) for (int j = i; j > 0 && z_of(list[j - 1]) > z_of(list[j]); j--) { web_node_t *t = list[j]; list[j] = list[j - 1]; list[j - 1] = t; }
+    while (kneg < k && z_of(list[kneg]) < 0) { paint_box(P, list[kneg], bx + list[kneg]->x, by + list[kneg]->y, depth + 1); kneg++; }
     paint_children(P, n, n, bx, by, depth, 0);
     // list markers
     for (int32_t i = n->frag_first; i >= 0; i = d->frags[i].next) {
@@ -604,13 +1032,9 @@ static void paint_box(P_t *P, web_node_t *n, float bx, float by, int depth)
     paint_frags(P, n, bx, by, depth);
     // positioned children, and then the absolutely positioned boxes by z-index
     paint_children(P, n, n, bx, by, depth, 1);
-    if (n->abs_first) {
-        web_node_t *list[64];
-        int k = 0;
-        for (web_node_t *a = n->abs_first; a && k < 64; a = a->abs_next) list[k++] = a;
-        for (int i = 1; i < k; i++) for (int j = i; j > 0 && z_of(list[j - 1]) > z_of(list[j]); j--) { web_node_t *t = list[j]; list[j] = list[j - 1]; list[j - 1] = t; }
-        for (int i = 0; i < k; i++) paint_box(P, list[i], bx + list[i]->x, by + list[i]->y, depth + 1);
-    }
+    for (int i = kneg; i < k; i++) paint_box(P, list[i], bx + list[i]->x, by + list[i]->y, depth + 1);
+    if ((n->lflags & LF_SCROLL) && s->ov_scroll) scroll_bars(P, n, ox, oy);
+    bx = ox; by = oy;
     P->cx0 = sc[0]; P->cy0 = sc[1]; P->cx1 = sc[2]; P->cy1 = sc[3];
     // the focus ring of a focused box (links are drawn by web_paint)
     if (d->focus == n && (n->tag == T_button || n->tag == T_a)) {
@@ -628,10 +1052,12 @@ void paint_doc(web_doc_t *d, uint16_t *fb, int stride, int x, int y, int w, int 
     // the page's background picture
     const style_t *rs = d->html->st && (d->html->st->bg_image || d->html->st->has_grad) ? d->html->st :
                         d->body && d->body->st && (d->body->st->bg_image || d->body->st->has_grad) ? d->body->st : NULL;
-    if (rs && rs->has_grad) fill_gradient(&P, P.ox, P.oy, (float)d->doc_w, (float)(d->doc_h > h + sy ? d->doc_h : h + sy), rs, 0);
+    // (sized by the view, not by the part being painted: a part painted alone matches the rest)
+    float pw = (float)(d->doc_w > d->lay_w ? d->doc_w : d->lay_w), ph = (float)(d->doc_h > d->lay_h ? d->doc_h : d->lay_h);
+    if (rs && rs->has_grad) fill_gradient(&P, P.ox, P.oy, (float)d->doc_w, ph, rs->grad, 0);
     if (rs && rs->bg_image) {
         web_image_t *img = image_for(d, rs->bg_image);
-        if (img) draw_bg_image(&P, rs, img, P.ox, P.oy, (float)(d->doc_w > w ? d->doc_w : w), (float)(d->doc_h > h + sy ? d->doc_h : h + sy));
+        if (img) draw_bg_image(&P, rs, img, P.ox, P.oy, pw, ph);
     }
     paint_box(&P, d->html, P.ox + d->html->x, P.oy + d->html->y, 0);
     // a focused link: a ring around its text
@@ -645,6 +1071,7 @@ void paint_doc(web_doc_t *d, uint16_t *fb, int stride, int x, int y, int w, int 
             fill(&P, fx - 2, fy - 1, 2, rh + 2, c); fill(&P, fx + rw, fy - 1, 2, rh + 2, c);
         }
     }
+    if (d->popup) paint_popup(&P);
 }
 
 void web_paint(web_doc_t *d, uint16_t *fb, int stride, int x, int y, int w, int h, int sx, int sy)
@@ -662,14 +1089,15 @@ static web_node_t *hit_box(web_doc_t *d, web_node_t *n, float bx, float by, floa
     by += tr_dy(n);
     int inside = x >= bx && x < bx + n->w && y >= by && y < by + n->h;
     if (s->overflow != OV_VISIBLE && n != d->html && n != d->body && !inside) return NULL;
-    // the top-most first: positioned boxes, then lines, then blocks
-    if (n->abs_first) {
-        web_node_t *list[64];
-        int k = 0;
-        for (web_node_t *a = n->abs_first; a && k < 64; a = a->abs_next) list[k++] = a;
-        for (int i = 1; i < k; i++) for (int j = i; j > 0 && z_of(list[j - 1]) > z_of(list[j]); j--) { web_node_t *t = list[j]; list[j] = list[j - 1]; list[j - 1] = t; }
-        for (int i = k - 1; i >= 0; i--) { web_node_t *h = hit_box(d, list[i], bx + list[i]->x, by + list[i]->y, x, y, depth + 1); if (h) return h; }
-    }
+    float ox = bx, oy = by;
+    if (n->lflags & LF_SCROLL) { bx -= n->sx; by -= n->sy; }
+    // the top-most first: positioned boxes, then lines, then blocks, then boxes below zero
+    web_node_t *list[64];
+    int k = 0, kneg = 0;
+    for (web_node_t *a = n->abs_first; a && k < 64; a = a->abs_next) list[k++] = a;
+    for (int i = 1; i < k; i++) for (int j = i; j > 0 && z_of(list[j - 1]) > z_of(list[j]); j--) { web_node_t *t = list[j]; list[j] = list[j - 1]; list[j - 1] = t; }
+    while (kneg < k && z_of(list[kneg]) < 0) kneg++;
+    for (int i = k - 1; i >= kneg; i--) { web_node_t *h = hit_box(d, list[i], bx + list[i]->x, by + list[i]->y, x, y, depth + 1); if (h) return h; }
     web_node_t *found = NULL;
     for (int32_t i = n->frag_first; i >= 0; i = d->frags[i].next) {
         frag_t *f = &d->frags[i];
@@ -680,8 +1108,10 @@ static web_node_t *hit_box(web_doc_t *d, web_node_t *n, float bx, float by, floa
         }
         if (f->kind == FR_MARKER) continue;
         // a little slack around words, for fingers
-        if (x >= bx + f->x - 1 && x < bx + f->x + f->w + 1 && y >= by + f->y - 2 && y < by + f->y + f->h + 2)
-            found = f->node->type == N_TEXT ? f->node->parent : f->node;
+        if (x >= bx + f->x - 1 && x < bx + f->x + f->w + 1 && y >= by + f->y - 2 && y < by + f->y + f->h + 2) {
+            web_node_t *el = f->node->type == N_TEXT ? f->node->parent : f->node;
+            if (!(el->st && el->st->no_pointer)) found = el;
+        }
     }
     if (found) return found;
     // children boxes, last on top
@@ -693,7 +1123,66 @@ static web_node_t *hit_box(web_doc_t *d, web_node_t *n, float bx, float by, floa
         if (h) best = h;
     }
     if (best) return best;
-    return inside ? n : NULL;
+    for (int i = kneg - 1; i >= 0; i--) { web_node_t *h = hit_box(d, list[i], bx + list[i]->x, by + list[i]->y, x, y, depth + 1); if (h) return h; }
+    (void)ox; (void)oy;
+    return inside && !s->no_pointer ? n : NULL;
+}
+
+// ================================================================ scroll boxes
+
+static int can_scroll(const web_node_t *n, int axis)    // axis 1 sideways, 2 down
+{
+    if (!(n->lflags & LF_SCROLL) || !n->st || !(n->st->ov_scroll & axis)) return 0;
+    return axis == 1 ? n->scw > n->w + 0.5f : n->sch > n->h + 0.5f;
+}
+
+int web_scroll_box(web_doc_t *d, int x, int y, int dx, int dy)
+{
+    if (!d || !d->laid || (!dx && !dy)) return 0;
+    for (web_node_t *n = web_hit(d, x, y); n; n = n->parent) {
+        if (n->type != N_ELEM || !(n->lflags & LF_SCROLL)) continue;
+        float nx = n->sx, ny = n->sy;
+        if (dx && can_scroll(n, 1)) { nx += dx; if (nx > n->scw - n->w) nx = n->scw - n->w; if (nx < 0) nx = 0; }
+        if (dy && can_scroll(n, 2)) { ny += dy; if (ny > n->sch - n->h) ny = n->sch - n->h; if (ny < 0) ny = 0; }
+        if (nx != n->sx || ny != n->sy) { n->sx = nx; n->sy = ny; dmg_node(d, n); return 1; }
+    }
+    return 0;
+}
+
+int web_damage(web_doc_t *d, int *x, int *y, int *w, int *h)
+{
+    if (!d) return 0;
+    int part = !d->dmg_full;
+    *x = *y = *w = *h = 0;
+    if (part && d->dmg[2] > d->dmg[0]) {
+        *x = (int)web_floor(d->dmg[0]);
+        *y = (int)web_floor(d->dmg[1]);
+        *w = (int)web_ceil(d->dmg[2]) - *x;
+        *h = (int)web_ceil(d->dmg[3]) - *y;
+    }
+    d->dmg_full = 0;
+    d->dmg[0] = d->dmg[1] = d->dmg[2] = d->dmg[3] = 0;
+    return part;
+}
+
+void dom_scroll_into_view(web_doc_t *d, web_node_t *n, int block)
+{
+    for (web_node_t *p = n->parent; p; p = p->parent) {
+        if (p->type != N_ELEM || !(p->lflags & LF_SCROLL) || !p->st) continue;
+        int x, y, w, h;
+        if (!web_rect(d, n, &x, &y, &w, &h)) return;
+        float px, py;
+        node_abs_pos(p, &px, &py);
+        float ih = p->h - p->st->border_w[0] - p->st->border_w[2];
+        float rel = y - (py + p->st->border_w[0]), want = 0;
+        if (block == 1) want = (ih - h) / 2;
+        else if (block == 2) want = ih - h;
+        else if (block == 3) { if (rel >= 0 && rel + h <= ih) continue; want = rel < 0 ? 0 : ih - h; }
+        float ny = p->sy + rel - want, top = p->sch - p->h;
+        if (ny > top) ny = top;
+        if (ny < 0) ny = 0;
+        p->sy = ny;
+    }
 }
 
 web_node_t *web_hit(web_doc_t *d, int x, int y)
@@ -768,7 +1257,6 @@ static int focusable(const web_node_t *n)
 }
 
 web_node_t *web_focus(web_doc_t *d) { return d ? d->focus : NULL; }
-void web_set_focus(web_doc_t *d, web_node_t *n) { if (d) d->focus = n; }
 
 web_node_t *web_focus_next(web_doc_t *d, int dir, int top, int bottom)
 {
@@ -792,7 +1280,7 @@ web_node_t *web_focus_next(web_doc_t *d, int dir, int top, int bottom)
                 int in = y + h > top && y < bottom;
                 if (in && !first_in) first_in = n;
                 if (in) last_in = n;
-                if (n == d->focus) { seen_focus = 1; focus_in_band = in; if (dir < 0) { if (prev) return d->focus = prev, prev; } }
+                if (n == d->focus) { seen_focus = 1; focus_in_band = in; if (dir < 0) { if (prev) { web_set_focus(d, prev); return prev; } } }
                 else if (seen_focus && !after) after = n;
                 prev = n;
             }
@@ -804,7 +1292,7 @@ web_node_t *web_focus_next(web_doc_t *d, int dir, int top, int bottom)
     else if (dir > 0) r = after ? after : first;
     else r = last;
     if (!r) r = dir > 0 ? first : last;
-    d->focus = r;
+    web_set_focus(d, r);
     return r;
 }
 
@@ -831,7 +1319,8 @@ int web_control(web_doc_t *d, web_node_t *n, web_node_t **ctl)
             if (web_strieq(t, "radio")) return WEB_CTL_RADIO;
             if (web_strieq(t, "submit") || web_strieq(t, "image")) return WEB_CTL_SUBMIT;
             if (web_strieq(t, "reset")) return WEB_CTL_RESET;
-            if (web_strieq(t, "button")) return WEB_CTL_BUTTON;
+            if (web_strieq(t, "button") || web_strieq(t, "color") || web_strieq(t, "file")) return WEB_CTL_BUTTON;
+            if (web_strieq(t, "range")) return WEB_CTL_RANGE;
             if (web_strieq(t, "hidden")) return WEB_CTL_NONE;
             if (web_strieq(t, "password")) return WEB_CTL_PASSWORD;
             return WEB_CTL_TEXT;
@@ -865,7 +1354,7 @@ static web_node_t *form_of(web_doc_t *d, web_node_t *n)
 void web_control_click(web_doc_t *d, web_node_t *n)
 {
     if (!d || !n) return;
-    if (n->tag == T_input && web_strieq(input_type(n), "checkbox")) { n->checked = !is_checked(n); d->styled = 0; }
+    if (n->tag == T_input && web_strieq(input_type(n), "checkbox")) { n->checked = !is_checked(n); dom_restyle_paint(d, n); }
     else if (n->tag == T_input && web_strieq(input_type(n), "radio")) {
         const char *name = dom_attr(n, "name");
         web_node_t *form = form_of(d, n);
@@ -873,14 +1362,15 @@ void web_control_click(web_doc_t *d, web_node_t *n)
         if (name)
             for (web_node_t *x = root; x; x = dom_next(x, root))
                 if (x->tag == T_input && web_strieq(input_type(x), "radio") && dom_attr(x, "name") && !strcmp(dom_attr(x, "name"), name) && form_of(d, x) == form)
-                    x->checked = 0;
+                    if (x->checked != 0) { x->checked = 0; dom_restyle_paint(d, x); }
         n->checked = 1;
-        d->styled = 0;
+        dom_restyle_paint(d, n);
     } else if (n->tag == T_select) {
         int idx, count = 0;
         selected_option(n, &idx);
         for (web_node_t *o = n->first; o; o = dom_next(o, n)) if (o->type == N_ELEM && o->tag == T_option) count++;
         if (count) n->selected = (int16_t)((idx + 1) % count);
+        dom_restyle(d, n);
     }
 }
 

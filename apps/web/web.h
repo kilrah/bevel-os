@@ -56,13 +56,18 @@ uint32_t web_background(web_doc_t *d);      // the page's colour, 0xRRGGBB
 // Paint the part of the document at (sx, sy) into a w x h area of a RGB565 frame (row stride in pixels).
 void web_paint(web_doc_t *d, uint16_t *fb, int stride, int x, int y, int w, int h, int sx, int sy);
 
+// What changed in the page's picture since the last call (after web_layout), so that only that part
+// needs painting again: 1 and a rectangle in document coordinates (w 0: nothing), or 0 when it could
+// be anything. Clears it.
+int web_damage(web_doc_t *d, int *x, int *y, int *w, int *h);
+
 // What is at a point of the document (document coordinates): the element, or NULL.
 web_node_t *web_hit(web_doc_t *d, int x, int y);
 // The link an element is in: its address (absolute, in buf), 1 if there is one.
 int web_link(web_doc_t *d, web_node_t *n, char *buf, int size);
 // Form controls
 enum { WEB_CTL_NONE, WEB_CTL_TEXT, WEB_CTL_PASSWORD, WEB_CTL_CHECK, WEB_CTL_RADIO, WEB_CTL_SUBMIT, WEB_CTL_BUTTON,
-       WEB_CTL_SELECT, WEB_CTL_TEXTAREA, WEB_CTL_RESET };
+       WEB_CTL_SELECT, WEB_CTL_TEXTAREA, WEB_CTL_RESET, WEB_CTL_RANGE };
 int  web_control(web_doc_t *d, web_node_t *n, web_node_t **ctl);   // WEB_CTL_*; *ctl = the control element
 const char *web_control_value(web_doc_t *d, web_node_t *ctl);
 void web_control_set(web_doc_t *d, web_node_t *ctl, const char *value);
@@ -77,12 +82,36 @@ int  web_form_submit(web_doc_t *d, web_node_t *ctl, char *url, int size, char **
 // its text submits the form, as Enter does in a desktop browser.
 int  web_form_fields(web_doc_t *d, web_node_t *ctl);
 
+// The pointer, at (x, y) of the document: pressed (WEB_PTR_DOWN), moved, released. The page's scripts get
+// their mouse and pointer events; a range slider follows it; a press in a text field puts the caret there;
+// an open list (web_select_open) takes it. Returns WEB_PTR_* flags: TAKEN, the press is the page's (do
+// not scroll the page with it); PAINT, the page's picture changed. Clicks are still web_click's.
+enum { WEB_PTR_DOWN, WEB_PTR_MOVE, WEB_PTR_UP };
+enum { WEB_PTR_TAKEN = 1, WEB_PTR_PAINT = 2 };
+int  web_pointer(web_doc_t *d, int what, int x, int y);
+// Keys for the focused control: a text field (or text area) is typed in in place, a range slider moves,
+// an open list moves its choice. 1 if the key was used (paint the page again). Enter in a field of one
+// line is not (0): the program sends the form, as a browser does.
+enum { WEB_KEY_LEFT = 1, WEB_KEY_RIGHT, WEB_KEY_UP, WEB_KEY_DOWN, WEB_KEY_HOME, WEB_KEY_END, WEB_KEY_PGUP, WEB_KEY_PGDN,
+       WEB_KEY_BACKSPACE, WEB_KEY_DELETE, WEB_KEY_ENTER, WEB_KEY_ESC, WEB_KEY_TAB, WEB_KEY_SELECT_ALL };
+int  web_edit_key(web_doc_t *d, int key);
+int  web_edit_text(web_doc_t *d, const char *utf8);     // typed or pasted text, at the caret
+int  web_edit_selection(web_doc_t *d, char *buf, int size);   // the selected text (to copy), its length
+// A <select>'s list, opened over the page (instead of a dialog): it takes the pointer and keys until a
+// choice is made or it is closed. web_popup_scroll: the wheel over it (1 if it was over it).
+void web_select_open(web_doc_t *d, web_node_t *sel);
+int  web_popup_open(web_doc_t *d);
+int  web_popup_scroll(web_doc_t *d, int x, int y, int dy);
+
 // Keyboard focus over links and controls
 web_node_t *web_focus(web_doc_t *d);
 void web_set_focus(web_doc_t *d, web_node_t *n);
 // The next (dir 1) or previous (-1) one, starting from the first one in the band [top, bottom) of the
 // document if the focus is not in it. NULL if there is none.
 web_node_t *web_focus_next(web_doc_t *d, int dir, int top, int bottom);
+// Scroll the box under a point of the document (one with overflow: auto or scroll, the innermost that
+// can still move that way) by dx, dy pixels. 1 if one moved: paint the page again.
+int web_scroll_box(web_doc_t *d, int x, int y, int dx, int dy);
 // The element with this id (or an <a name>), for links to a part of the page; NULL if none.
 web_node_t *web_by_id(web_doc_t *d, const char *id);
 // Where an element is drawn (document coordinates): 1 if it is.

@@ -1504,6 +1504,19 @@ static int js_on_stack(void (*fn)(void *), void *arg) { return os->big_stack_cal
 // made. The frame is drawn on the canvas as in the text view, with the page's area left at the key.
 static int ov_key = -1;         // the key; -1: not known yet (a new canvas)
 
+// a part of the view (view coordinates, clipped to it) painted and shown
+static void eng_paint_part(uint16_t *fb, int w16, int x0, int y0, int x1, int y1)
+{
+    int vx = view_x(), vy = view_y(), vw = view_w(), vh = view_h();
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > vw) x1 = vw;
+    if (y1 > vh) y1 = vh;
+    if (x1 <= x0 || y1 <= y0) return;
+    web_paint(doc, fb, w16, vx + x0, vy + y0, x1 - x0, y1 - y0, scroll_x + x0, scroll + y0);
+    os->flush16_rect(vx + x0, vy + y0, x1 - x0, y1 - y0);
+}
+
 static void eng_draw(void)
 {
     if (doc) eng_layout();      // nothing to do unless something changed
@@ -1515,14 +1528,35 @@ static void eng_draw(void)
     if (fresh && cv) ov_key = cv[0] >= 0x40 ? cv[0] : 0x40;
     // the page first, so the frame never uncovers an old picture of it; only when it changed (typing
     // an address or the status line leave it alone)
+    // (the page's own changes the engine can tell: then only where they are, if nothing else moved)
     static uintptr_t last[10];
-    uintptr_t now[10] = {(uintptr_t)doc, (uintptr_t)(doc ? web_focus(doc) : NULL), scroll, scroll_x, vx, vy, vw, vh, doc_h, page_ver};
+    uintptr_t now[10] = {(uintptr_t)doc, scroll, scroll_x, vx, vy, vw, vh, doc_h, page_ver, (uintptr_t)(doc ? web_focus(doc) : NULL)};
+    int dx = 0, dy = 0, dw = 0, dh = 0;
+    int part = doc && web_damage(doc, &dx, &dy, &dw, &dh);
     if (fresh || memcmp(now, last, sizeof(now))) {
+        // the same page in the same place, perhaps scrolled up or down
+        int same = !fresh && now[0] == last[0] && now[2] == last[2] && !memcmp(&now[3], &last[3], 5 * sizeof(uintptr_t));
+        int sdy = scroll - (int)(intptr_t)last[1];
         memcpy(last, now, sizeof(now));
         if (fb && vw > 0 && vh > 0 && vx + vw <= w16 && vy + vh <= h16) {
-            if (doc) web_paint(doc, fb, w16, vx, vy, vw, vh, scroll_x, scroll);
-            else for (int y = vy; y < vy + vh; y++) for (int x = vx; x < vx + vw; x++) fb[y * w16 + x] = 0xFFFF;
-            os->flush16_rect(vx, vy, vw, vh);
+            if (!doc) {
+                for (int y = vy; y < vy + vh; y++) for (int x = vx; x < vx + vw; x++) fb[y * w16 + x] = 0xFFFF;
+                os->flush16_rect(vx, vy, vw, vh);
+            } else if (same && part && sdy > -vh && sdy < vh) {
+                // scrolled: what stays in view moves, only what comes into it is painted
+                if (sdy > 0) {
+                    for (int y = 0; y < vh - sdy; y++) memmove(fb + (vy + y) * w16 + vx, fb + (vy + y + sdy) * w16 + vx, vw * 2);
+                    eng_paint_part(fb, w16, 0, vh - sdy, vw, vh);
+                } else if (sdy < 0) {
+                    for (int y = vh - 1; y >= -sdy; y--) memmove(fb + (vy + y) * w16 + vx, fb + (vy + y + sdy) * w16 + vx, vw * 2);
+                    eng_paint_part(fb, w16, 0, 0, vw, -sdy);
+                }
+                // and what changed in the page
+                if (dw > 0) eng_paint_part(fb, w16, dx - scroll_x, dy - scroll, dx - scroll_x + dw, dy - scroll + dh);
+                if (sdy) os->flush16_rect(vx, vy, vw, vh);
+            } else {
+                eng_paint_part(fb, w16, 0, 0, vw, vh);
+            }
         }
     }
     os->fill(vx - 2, vy - 2, vw + 4 + SB_W, vh + 4, K_WHITE);
@@ -1542,9 +1576,10 @@ static void eng_describe(web_node_t *n)
 {
     web_node_t *ctl;
     switch (n ? web_control(doc, n, &ctl) : WEB_CTL_NONE) {
-    case WEB_CTL_TEXT: case WEB_CTL_PASSWORD: case WEB_CTL_TEXTAREA: set_status("A text field: click it (or Enter) to type"); return;
+    case WEB_CTL_TEXT: case WEB_CTL_PASSWORD: case WEB_CTL_TEXTAREA: set_status("A text field: click it and type"); return;
     case WEB_CTL_CHECK: case WEB_CTL_RADIO: set_status("A choice: click it (or Enter) to change it"); return;
-    case WEB_CTL_SELECT: set_status("A list: click it (or Enter) for its next choice"); return;
+    case WEB_CTL_SELECT: set_status("A list: click it (or Enter) to choose"); return;
+    case WEB_CTL_RANGE: set_status("A slider: drag it, or use the arrow keys"); return;
     case WEB_CTL_SUBMIT: set_status("Sends the form"); return;
     case WEB_CTL_BUTTON: case WEB_CTL_RESET:
         set_status(web_scripts_on() ? "A button" : "This button needs scripts, which are turned off");
@@ -1615,40 +1650,30 @@ static int eng_key_event(const bv_event_t *e, int down)
     return doc ? web_key_event(doc, down, key_name(e, one), e->key, mods) : 0;
 }
 
-static void eng_activate(web_node_t *n)
+// a click on an element (by_key: Enter on the focused one)
+static void eng_activate(web_node_t *n, int by_key)
 {
     if (!doc || !n) return;
     web_node_t *ctl;
     int k = web_control(doc, n, &ctl);
     if (k != WEB_CTL_NONE) { web_set_focus(doc, ctl); dirty = 1; }
+    // Enter in a field of one line sends its form (its scripts saw the key already)
+    if (by_key && (k == WEB_CTL_TEXT || k == WEB_CTL_PASSWORD)) { eng_submit(ctl); return; }
     // the page's scripts see the click first: 1 they cancelled it, 2 they had a checkbox or radio button change
     int sc = web_click(doc, n);
     if (sc == 1) return;
     switch (k) {
-    case WEB_CTL_TEXT: case WEB_CTL_PASSWORD: case WEB_CTL_TEXTAREA: {
-        char buf[URL_MAX];
-        const char *v = web_control_value(doc, ctl);
-        scpy(buf, v ? v : "", sizeof(buf));
-        draw();
-        if (!os->input_box(k == WEB_CTL_PASSWORD ? "Password" : "Text", "The text for this field:", buf, sizeof(buf))) return;
-        web_control_set(doc, ctl, buf);
-        page_ver++;
-        dirty = 1;
-        // for the scripts: the text went in, then Enter (which is what OK stands for)
-        web_input_event(doc, ctl);
-        if (k != WEB_CTL_TEXTAREA) {
-            bv_event_t enter = {.type = BV_KEY_DOWN, .key = BV_K_ENTER};
-            int stopped = eng_key_event(&enter, 1);
-            eng_key_event(&enter, 0);
-            // a form with one line to type in is sent when it is typed, as Enter does
-            if (!stopped && web_form_fields(doc, ctl) == 1) eng_submit(ctl);
-        }
+    case WEB_CTL_TEXT: case WEB_CTL_PASSWORD: case WEB_CTL_TEXTAREA: case WEB_CTL_RANGE:
+        page_ver++;     // typed in place (eng_field_key); the caret is where the pointer was pressed
         return;
-    }
-    case WEB_CTL_CHECK: case WEB_CTL_RADIO: case WEB_CTL_SELECT:
+    case WEB_CTL_SELECT:
+        web_select_open(doc, ctl);
+        page_ver++;
+        return;
+    case WEB_CTL_CHECK: case WEB_CTL_RADIO:
         if (sc != 2) {
             web_control_click(doc, ctl);
-            if (k == WEB_CTL_SELECT) web_input_event(doc, ctl);
+            web_input_event(doc, ctl);
         }
         page_ver++;
         return;
@@ -1687,6 +1712,79 @@ static void eng_activate(web_node_t *n)
     go(u, 1);
 }
 
+// the engine's name for an editing key, or 0
+static int edit_code(const bv_event_t *e)
+{
+    switch (e->key) {
+    case BV_K_LEFT: return WEB_KEY_LEFT;
+    case BV_K_RIGHT: return WEB_KEY_RIGHT;
+    case BV_K_UP: return WEB_KEY_UP;
+    case BV_K_DOWN: return WEB_KEY_DOWN;
+    case BV_K_HOME: return WEB_KEY_HOME;
+    case BV_K_END: return WEB_KEY_END;
+    case BV_K_PGUP: return WEB_KEY_PGUP;
+    case BV_K_PGDN: return WEB_KEY_PGDN;
+    case BV_K_BACKSPACE: return WEB_KEY_BACKSPACE;
+    case BV_K_DELETE: return WEB_KEY_DELETE;
+    case BV_K_ENTER: case BV_K_KP_ENTER: return WEB_KEY_ENTER;
+    case BV_K_ESC: return WEB_KEY_ESC;
+    case BV_K_TAB: return WEB_KEY_TAB;
+    }
+    return 0;
+}
+
+// A key for an open list, or for the focused text field or slider: 1 if it was used; 2 if not, but the
+// page's scripts had it already (its keydown); 0 if it is not for them.
+static int eng_field_key(const bv_event_t *e)
+{
+    int ctrl = e->mods & BV_MOD_CTRL;
+    if (e->mods & BV_MOD_ALT) return 0;
+    if (web_popup_open(doc)) {
+        int k = edit_code(e);
+        if (k) web_edit_key(doc, k);
+        page_ver++;
+        dirty = 1;
+        return 1;
+    }
+    web_node_t *f = web_focus(doc), *ctl;
+    int kind = f ? web_control(doc, f, &ctl) : WEB_CTL_NONE;
+    int text = kind == WEB_CTL_TEXT || kind == WEB_CTL_PASSWORD || kind == WEB_CTL_TEXTAREA;
+    if (!text && kind != WEB_CTL_RANGE) return 0;
+    if (eng_key_event(e, 1)) return 1;      // a script took it
+    int used = 0;
+    if (ctrl) {
+        if (!text) return 2;
+        if (e->key == BV_K_A) used = web_edit_key(doc, WEB_KEY_SELECT_ALL);
+        else if (e->key == BV_K_C || e->key == BV_K_X) {
+            char b[URL_MAX];
+            int n = web_edit_selection(doc, b, sizeof(b));
+            if (n) { os->clip_set(b, n); if (e->key == BV_K_X) web_edit_key(doc, WEB_KEY_DELETE); }
+            used = 1;
+        } else if (e->key == BV_K_V) {
+            char clip[URL_MAX];
+            os->clip_get(clip, sizeof(clip));
+            used = web_edit_text(doc, clip);
+        } else return 2;
+    } else if (e->key == BV_K_ESC && text) {
+        web_set_focus(doc, NULL);         // done typing: the keys are the page's again
+        used = 1;
+    } else {
+        int k = edit_code(e);
+        used = k ? web_edit_key(doc, k) : 0;
+        if (!used && text && (unsigned char)e->ch >= 32 && e->ch != 127) {
+            // the character, as UTF-8 (Latin-1 above 127)
+            unsigned c = (unsigned char)e->ch;
+            char u[3] = {(char)c, 0, 0};
+            if (c >= 0x80) { u[0] = (char)(0xC0 | c >> 6); u[1] = (char)(0x80 | (c & 63)); }
+            used = web_edit_text(doc, u);
+        }
+    }
+    if (!used) return 2;
+    page_ver++;
+    dirty = 1;
+    return 1;
+}
+
 static int eng_key(const bv_event_t *e)
 {
     if (!doc) return 0;
@@ -1706,7 +1804,7 @@ static int eng_key(const bv_event_t *e)
         dirty = 1;
         return 1;
     }
-    case BV_K_ENTER: case BV_K_KP_ENTER: eng_activate(web_focus(doc)); return 1;
+    case BV_K_ENTER: case BV_K_KP_ENTER: eng_activate(web_focus(doc), 1); return 1;
     case BV_K_LEFT: scroll_x -= 40; clamp_scroll(); dirty = 1; return 1;
     case BV_K_RIGHT: scroll_x += 40; clamp_scroll(); dirty = 1; return 1;
     }
@@ -1813,9 +1911,17 @@ static void key(const bv_event_t *e)
     if (alt && !ctrl && e->key == BV_K_HOME) { go("about:home", 1); return; }
     if (e->key == BV_K_ESC && loading) { stop(); return; }
     if (focus == F_URL) { field_key(e); return; }
+#if WEB_ENGINE
+    int seen = 0;       // the page's scripts had its keydown
+    if (engine && doc) {
+        int r = eng_field_key(e);
+        if (r == 1) return;
+        seen = r == 2;
+    }
+#endif
     if (ctrl || alt) return;
 #if WEB_ENGINE
-    if (engine && eng_key_event(e, 1)) return;     // a script took the key
+    if (engine && !seen && eng_key_event(e, 1)) return;     // a script took the key
     if (engine && eng_key(e)) return;
 #endif
     int page = view_h() - 30;
@@ -1852,10 +1958,14 @@ static void key_up(const bv_event_t *e)
 }
 
 // the pointer: buttons, the address, the scroll bar, links; dragging the page scrolls it (for touch)
-static enum { M_NONE, M_BUTTON, M_THUMB, M_PAGE } mdrag;
+static enum { M_NONE, M_BUTTON, M_THUMB, M_PAGE, M_ENGINE } mdrag;
 static int press_x, press_y, press_scroll, press_scroll_x, press_link, dragged;
 #if WEB_ENGINE
 static web_node_t *press_node;
+static int last_x, last_y;      // where a drag was at its last move
+static int in_view(int x, int y) { return x >= view_x() && x < view_x() + view_w() && y >= view_y() && y < view_y() + view_h(); }
+static int doc_x(int x) { return x - view_x() + scroll_x; }
+static int doc_y(int y) { return y - view_y() + scroll; }
 #endif
 
 static void mouse_down(int x, int y, int clicks)
@@ -1873,6 +1983,10 @@ static void mouse_down(int x, int y, int clicks)
         return;
     }
     if (focus == F_URL) { focus = F_VIEW; field_set(url); dirty = 1; }
+#if WEB_ENGINE
+    // a press outside the page closes a list open on it
+    if (engine && doc && web_popup_open(doc) && !in_view(x, y)) { web_edit_key(doc, WEB_KEY_ESC); page_ver++; dirty = 1; }
+#endif
     int sx = sb_x();
     if (x >= sx && x < sx + SB_W && y >= view_y() && y < view_y() + view_h()) {
         int ty, th;
@@ -1889,6 +2003,15 @@ static void mouse_down(int x, int y, int clicks)
     press_link = link_at(x, y);
 #if WEB_ENGINE
     press_node = engine ? eng_at(x, y) : NULL;
+    last_x = x; last_y = y;
+    if (engine && doc && in_view(x, y)) {
+        // the page's own first: scripts, sliders, an open list
+        int had_list = web_popup_open(doc);
+        int r = web_pointer(doc, WEB_PTR_DOWN, doc_x(x), doc_y(y));
+        if (r & WEB_PTR_PAINT) { page_ver++; dirty = 1; }
+        if (had_list) press_node = NULL;
+        if (r & WEB_PTR_TAKEN) mdrag = M_ENGINE;
+    }
 #endif
 }
 
@@ -1900,8 +2023,28 @@ static void mouse_move(int x, int y, int buttons)
         if (track > th && doc_h > view_h()) { scroll = press_scroll + (y - press_y) * (doc_h - view_h()) / (track - th); clamp_scroll(); dirty = 1; }
         return;
     }
+#if WEB_ENGINE
+    if (mdrag == M_ENGINE) {
+        if (!dragged && (y - press_y > 8 || press_y - y > 8 || x - press_x > 8 || press_x - x > 8)) dragged = 1;
+        if (web_pointer(doc, WEB_PTR_MOVE, doc_x(x), doc_y(y)) & WEB_PTR_PAINT) { page_ver++; dirty = 1; }
+        return;
+    }
+#endif
     if (mdrag == M_PAGE) {
         if (!dragged && (y - press_y > 8 || press_y - y > 8 || x - press_x > 8 || press_x - x > 8)) dragged = 1;
+#if WEB_ENGINE
+        if (engine && doc) {
+            if (web_pointer(doc, WEB_PTR_MOVE, doc_x(x), doc_y(y)) & WEB_PTR_PAINT) { page_ver++; dirty = 1; }
+            if (dragged) {
+                // a box with its own scrolling under the press moves first, then the page
+                int dx = last_x - x, dy = last_y - y;
+                last_x = x; last_y = y;
+                if (web_scroll_box(doc, doc_x(press_x), doc_y(press_y), dx, dy)) { page_ver++; dirty = 1; return; }
+                scroll += dy; scroll_x += dx; frag_hold = 0; clamp_scroll(); dirty = 1;
+            }
+            return;
+        }
+#endif
         if (dragged) { scroll = press_scroll - (y - press_y); scroll_x = press_scroll_x - (x - press_x); frag_hold = 0; clamp_scroll(); dirty = 1; }
         return;
     }
@@ -1925,7 +2068,8 @@ static void mouse_up(int x, int y)
         }
 #if WEB_ENGINE
     } else if (engine) {
-        if (mdrag == M_PAGE && !dragged && press_node && press_node == eng_at(x, y)) eng_activate(press_node);
+        if ((mdrag == M_PAGE || mdrag == M_ENGINE) && doc && (web_pointer(doc, WEB_PTR_UP, doc_x(x), doc_y(y)) & WEB_PTR_PAINT)) { page_ver++; dirty = 1; }
+        if ((mdrag == M_PAGE || mdrag == M_ENGINE) && !dragged && press_node && press_node == eng_at(x, y)) eng_activate(press_node, 0);
 #endif
     } else if (mdrag == M_PAGE && !dragged && press_link >= 0 && press_link == link_at(x, y)) {
         focus_link = press_link;
@@ -2020,6 +2164,14 @@ int app_main(const bevel_api_t *api, const char *arg)
                 case BV_MOUSE_MOVE: mouse_move(ev.x, ev.y, ev.button); break;
                 case BV_MOUSE_UP: mouse_up(ev.x, ev.y); break;
                 case BV_WHEEL:
+#if WEB_ENGINE
+                    // over the page: an open list, or a box with its own scrolling, before the page
+                    if (engine && doc && in_view(ev.x, ev.y)) {
+                        int st = -BV_WHEEL_STEPS(&ev), sh = ev.mods & BV_MOD_SHIFT;
+                        if (web_popup_scroll(doc, doc_x(ev.x), doc_y(ev.y), st) ||
+                            web_scroll_box(doc, doc_x(ev.x), doc_y(ev.y), sh ? st * 45 : 0, sh ? 0 : st * 45)) { page_ver++; dirty = 1; break; }
+                    }
+#endif
                     if (ev.mods & BV_MOD_SHIFT) { scroll_x -= BV_WHEEL_STEPS(&ev) * 45; clamp_scroll(); dirty = 1; }
                     else scroll_by(-BV_WHEEL_STEPS(&ev) * 45);
                     break;

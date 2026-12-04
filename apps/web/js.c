@@ -249,7 +249,7 @@ static JSValue n_set_attr(JSContext *ctx, JSValueConst this_val, int argc, JSVal
         dom_set_attr(J->d, n, name, v);
         // the value and checked attributes are the control's state until the user or a script changes it
         if (!strcmp(name, "value") && n->tag == T_input) n->value = NULL;
-        dom_changed(J->d);
+        dom_restyle_attr(J->d, n, name);
     }
     FREE(name);
     FREE(v);
@@ -290,8 +290,8 @@ static JSValue n_text(JSContext *ctx, JSValueConst this_val, int argc, JSValueCo
 
 static void remove_children(web_doc_t *d, web_node_t *n)
 {
+    dom_restyle(d, n);
     while (n->first) dom_detach(n->first);
-    dom_changed(d);
 }
 
 static JSValue n_set_text(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
@@ -302,7 +302,7 @@ static JSValue n_set_text(JSContext *ctx, JSValueConst this_val, int argc, JSVal
     if (!s) return JS_EXCEPTION;
     js_t *J = J_of(ctx);
     if (n->type == N_TEXT || n->type == N_COMMENT) {
-        if ((size_t)n->text_len != len || memcmp(n->text, s, len)) { set_node_text(J->d, n, s, len); dom_changed(J->d); }
+        if ((size_t)n->text_len != len || memcmp(n->text, s, len)) { set_node_text(J->d, n, s, len); dom_restyle(J->d, n); }
     } else if (n->type == N_ELEM) {
         // the same text again is common (a counter shown on every update): leave the tree alone then
         if (!(n->first && n->first == n->last && n->first->type == N_TEXT && (size_t)n->first->text_len == len && !memcmp(n->first->text, s, len))) {
@@ -363,8 +363,8 @@ static JSValue n_remove(JSContext *ctx, JSValueConst this_val, int argc, JSValue
     js_t *J = J_of(ctx);
     if (c->parent) {
         if (J->d->focus && dom_is_ancestor(c, J->d->focus)) J->d->focus = NULL;
+        dom_restyle(J->d, c->parent);
         dom_detach(c);
-        dom_changed(J->d);
     }
     return JS_UNDEFINED;
 }
@@ -551,12 +551,17 @@ static JSValue n_set_value(JSContext *ctx, JSValueConst this_val, int argc, JSVa
             i++;
         }
         n->selected = (int16_t)found;
-        dom_changed(J->d);
+        dom_restyle(J->d, n);
     } else if (n->tag == T_input || n->tag == T_textarea) {
-        if (!n->value || strcmp(n->value, v)) { web_control_set(J->d, n, v); dom_changed(J->d); }
+        if (!n->value || strcmp(n->value, v)) {
+            web_control_set(J->d, n, v);
+            const char *t = dom_attr(n, "type");
+            // what a text field or a slider shows is drawn from its value; a button's sizes it
+            if (dom_text_field(n) || (t && web_strieq(t, "range"))) dom_restyle_paint(J->d, n); else dom_restyle(J->d, n);
+        }
     } else if (n->type == N_ELEM) {
         dom_set_attr(J->d, n, "value", v);
-        dom_changed(J->d);
+        dom_restyle(J->d, n);
     }
     FREE(v);
     return JS_UNDEFINED;
@@ -588,7 +593,7 @@ static JSValue n_set_checked(JSContext *ctx, JSValueConst this_val, int argc, JS
     const char *t = dom_attr(n, "type");
     if (on && t && web_strieq(t, "radio")) web_control_click(J->d, n);    // and the others of its group off
     else n->checked = on;
-    dom_changed(J->d);
+    dom_restyle_paint(J->d, n);
     return JS_UNDEFINED;
 }
 
@@ -604,7 +609,7 @@ static JSValue n_set_sel_index(JSContext *ctx, JSValueConst this_val, int argc, 
     NODE(n, 0);
     int i;
     if (to_int(ctx, &i, argv[1])) return JS_EXCEPTION;
-    if (n->tag == T_select) { n->selected = (int16_t)i; dom_changed(J_of(ctx)->d); }
+    if (n->tag == T_select) { n->selected = (int16_t)i; dom_restyle(J_of(ctx)->d, n); }
     return JS_UNDEFINED;
 }
 
@@ -646,15 +651,60 @@ static JSValue n_scroll_to(JSContext *ctx, JSValueConst this_val, int argc, JSVa
     return JS_UNDEFINED;
 }
 
+// a scroll box: [scrollLeft, scrollTop, scrollWidth, scrollHeight, clientWidth, clientHeight], or null
+static JSValue n_scroll(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    NODE(n, 0);
+    js_t *J = J_of(ctx);
+    layout_now(J->d);
+    if (n->type != N_ELEM || !(n->lflags & LF_SCROLL) || !n->st) return JS_NULL;
+    const float *b = n->st->border_w;
+    int v[6] = {(int)n->sx, (int)n->sy, (int)(n->scw - b[1] - b[3] + 0.5f), (int)(n->sch - b[0] - b[2] + 0.5f),
+                (int)(n->w - b[1] - b[3] + 0.5f), (int)(n->h - b[0] - b[2] + 0.5f)};
+    JSValue a = JS_NewArray(ctx);
+    for (int i = 0; i < 6; i++) JS_SetPropertyUint32(ctx, a, i, JS_NewInt32(ctx, v[i]));
+    return a;
+}
+
+static JSValue n_set_scroll(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    NODE(n, 0);
+    double x, y;
+    if (JS_ToFloat64(ctx, &x, argv[1]) || JS_ToFloat64(ctx, &y, argv[2])) return JS_EXCEPTION;
+    js_t *J = J_of(ctx);
+    layout_now(J->d);
+    if (n->type != N_ELEM || !(n->lflags & LF_SCROLL)) return JS_UNDEFINED;
+    float xm = n->scw - n->w, ym = n->sch - n->h;
+    float nx = x > xm ? xm : (float)x, ny = y > ym ? ym : (float)y;
+    if (nx < 0 || nx != nx) nx = 0;
+    if (ny < 0 || ny != ny) ny = 0;
+    if (nx != n->sx || ny != n->sy) { dmg_node(J->d, n); n->sx = nx; n->sy = ny; J->d->changed = 1; }
+    return JS_UNDEFINED;
+}
+
+// scrollIntoView, in the scroll boxes the element is in (the page itself is the prelude's)
+static JSValue n_into_view(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    NODE(n, 0);
+    int block;
+    if (to_int(ctx, &block, argv[1])) return JS_EXCEPTION;
+    js_t *J = J_of(ctx);
+    layout_now(J->d);
+    dom_scroll_into_view(J->d, n, block);
+    dmg_all(J->d);
+    J->d->changed = 1;
+    return JS_UNDEFINED;
+}
+
 static JSValue n_focus(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 {
     js_t *J = J_of(ctx);
     if (argc < 1 || JS_IsNull(argv[0]) || JS_IsUndefined(argv[0])) {
-        if (J->d->focus) { J->d->focus = NULL; J->d->changed = 1; }
+        if (J->d->focus) { dom_focus(J->d, NULL); J->d->changed = 1; }
         return JS_UNDEFINED;
     }
     NODE(n, 0);
-    if (J->d->focus != n) { J->d->focus = n; J->d->changed = 1; }
+    if (J->d->focus != n) { dom_focus(J->d, n); J->d->changed = 1; }
     return JS_UNDEFINED;
 }
 
@@ -928,7 +978,8 @@ static const JSCFunctionListEntry s_fns[] = {
     JS_CFUNC_DEF("storeLoad", 0, n_store_load), JS_CFUNC_DEF("storeSave", 1, n_store_save),
     JS_CFUNC_DEF("log", 1, n_log), JS_CFUNC_DEF("dialog", 3, n_dialog), JS_CFUNC_DEF("now", 0, n_now),
     JS_CFUNC_DEF("current", 0, n_current), JS_CFUNC_DEF("doc", 1, n_doc), JS_CFUNC_DEF("restyle", 0, n_restyle),
-    JS_CFUNC_DEF("protos", 1, n_protos),
+    JS_CFUNC_DEF("protos", 1, n_protos), JS_CFUNC_DEF("scroll", 1, n_scroll), JS_CFUNC_DEF("setScroll", 3, n_set_scroll),
+    JS_CFUNC_DEF("intoView", 2, n_into_view),
 };
 
 // ================================================================ calling the prelude
@@ -1206,11 +1257,11 @@ static int toggle_click(js_t *J, web_node_t *ctl, web_node_t *target)
         if (was_on) return dispatch(J, target, "click", NULL);     // a radio button that is on stays on
     }
     web_control_click(d, ctl);
-    dom_changed(d);
     if (dispatch(J, target, "click", NULL)) {
         ctl->checked = was;
         if (prev_on) prev_on->checked = 1;
-        dom_changed(d);
+        dom_restyle(d, ctl);
+        if (prev_on) dom_restyle(d, prev_on);
         return 1;
     }
     dispatch(J, ctl, "input", NULL);
@@ -1223,8 +1274,6 @@ static int web_click_now(web_doc_t *d, web_node_t *n)
     js_t *J = d ? d->js : NULL;
     while (n && n->type != N_ELEM) n = n->parent;
     if (!J || J->failed || !n) return 0;
-    dispatch(J, n, "mousedown", NULL);
-    dispatch(J, n, "mouseup", NULL);
     web_node_t *ctl = NULL;
     int k = web_control(d, n, &ctl);
     int toggle = k == WEB_CTL_CHECK || k == WEB_CTL_RADIO;
@@ -1395,6 +1444,17 @@ int web_key_event(web_doc_t *d, int down, const char *key, int code, int mods)
     if (!d || !d->js) return 0;
     call_t c = {.d = d, .i1 = down, .s1 = key, .i2 = code, .i3 = mods};
     hop(d, c_key, &c);
+    return c.r;
+}
+
+static void c_event(void *a) { call_t *c = a; js_t *J = c->d->js; c->r = J && !J->failed ? dispatch(J, c->n, c->s1, c->s2) : 0; }
+int js_event(web_doc_t *d, web_node_t *n, const char *type, const char *extra)
+{
+    if (!d || !d->js || !n) return 0;
+    while (n && n->type != N_ELEM && n->type != N_DOC) n = n->parent;
+    if (!n) return 0;
+    call_t c = {.d = d, .n = n, .s1 = type, .s2 = extra};
+    hop(d, c_event, &c);
     return c.r;
 }
 
