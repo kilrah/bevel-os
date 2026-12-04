@@ -22,14 +22,19 @@ endif()
 # the Settings sliders and the taskbar clock the same shape on both.
 # Loadable programs are built for one CPU each: same source, two toolchains.
 # tools/build_apps.sh and tools/build_doom.sh take the target as an argument.
-# What goes into the image: the sample files and the four programs for this board. On the S3 the
-# 705 kB chime is not worth embedding (there is nothing to make noise), so it is not in the list.
+# What goes into the image: the sample files and the programs for this board, each compressed at build
+# time (tools/pack_bundle.py; storage.c inflates them onto the drive). On the S3 the 705 kB chime is not
+# worth embedding (there is nothing to make noise), so it is not in the list.
 set(EMBEDDED "../disk/Documents/Welcome.txt" "../disk/Pictures/Bevel.bmp"
              "${APP_DIR}/Snake.elf" "${APP_DIR}/Hello.elf" "${APP_DIR}/CrashTest.elf" "${APP_DIR}/Doom.elf"
              "${APP_DIR}/Browser.elf")
 if(NOT IDF_TARGET STREQUAL "esp32s3")
     # and the music player (apps/Player.c): the S3 has no sound output for it
     list(APPEND EMBEDDED "../disk/Music/Chime.wav" "${APP_DIR}/Player.elf" "${APP_DIR}/WLED.elf")
+    # and the fonts of the browser's page engine (apps/web), which only the P4's browser has, with
+    # their licence (Noto, SIL OFL 1.1)
+    list(APPEND EMBEDDED "../disk/System/Fonts/Sans.ttf" "../disk/System/Fonts/Sans-Bold.ttf" "../disk/System/Fonts/Mono.ttf"
+                         "../disk/System/Fonts/OFL.txt")
 endif()
 
 idf_component_register(SRCS "main.c" "boot.c" "board.c" "audio.c" "clock.c" ${BOARD_SRCS}
@@ -42,8 +47,18 @@ idf_component_register(SRCS "main.c" "boot.c" "board.c" "audio.c" "clock.c" ${BO
                                 esp_psram spi_flash
                                 esp_timer esp_hw_support fatfs wear_levelling vfs mbedtls esp_app_format
                                 esp_wifi esp_netif esp_event nvs_flash esp_http_client esp_http_server esp-tls
-                                ${BOARD_REQUIRES}
-                       EMBED_FILES ${EMBEDDED})
+                                ${BOARD_REQUIRES})
+idf_build_get_property(python PYTHON)
+foreach(file ${EMBEDDED})
+    get_filename_component(src "${file}" ABSOLUTE)
+    get_filename_component(name "${file}" NAME)
+    set(packed "${CMAKE_CURRENT_BINARY_DIR}/bundle/${name}.z")      # Doom.elf -> _binary_Doom_elf_z_start
+    add_custom_command(OUTPUT "${packed}"
+        COMMAND "${python}" "${CMAKE_CURRENT_SOURCE_DIR}/../tools/pack_bundle.py" "${src}" "${packed}"
+        DEPENDS "${src}" "${CMAKE_CURRENT_SOURCE_DIR}/../tools/pack_bundle.py"
+        VERBATIM)
+    target_add_binary_data(${COMPONENT_LIB} "${packed}" BINARY)
+endforeach()
 target_compile_options(${COMPONENT_LIB} PRIVATE -Wno-format-truncation)
 if(NOT IDF_TARGET STREQUAL "esp32s3")
     # The drawing loops run from cached memory, and where they fall across cache lines changed text and

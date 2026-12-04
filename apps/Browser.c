@@ -1,9 +1,14 @@
-// Browser: a small early-90s style web browser, as a program. HTTP and HTTPS, HTML as text: headings,
-// lists, links, preformatted text, rules and simple search forms. No scripts, no style sheets.
+// Browser: a small early-90s style web browser, as a program. HTTP and HTTPS.
 //
-// The window is drawn on the ordinary canvas, so it runs on both boards: a toolbar (Back, Forward,
-// Reload/Stop, Home and the address), the page with its scroll bar, and a status line. Pages are
-// fetched by the program's second thread, which waits for one address at a time.
+// On the P4 the page engine (apps/web, built in with WEB_ENGINE) draws the page in true colour: style
+// sheets, fonts, pictures and forms, no scripts yet. On the S3, or when the engine's fonts are missing
+// from the drive, the page is shown as text: headings, lists, links, preformatted text, rules and
+// simple search forms.
+//
+// The window's frame is drawn on the ordinary canvas: a toolbar (Back, Forward, Reload/Stop, Home and
+// the address), the page with its scroll bar, and a status line. The engine's page goes on the
+// true-colour layer, with the frame copied around it. Pages, and the files a page needs, are fetched by
+// the program's second thread, which also decodes the pictures.
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -48,12 +53,29 @@ static char *text; static int text_len, text_cap;
 static box_t *boxes; static int nbox, box_cap;
 static char **links; static int nlinks, link_cap;
 static int doc_h, scroll, focus_link = -1, laid_w;
+static int doc_w, scroll_x;             // sideways, for pages wider than the window (page engine only)
+static int frag_hold;                   // the page was opened at a part of it: keep it there while it loads
 static char *hist[HIST_MAX]; static int hpos, hlen;
 static int loading;
 static int dirty = 1;
 static char status_text[URL_MAX];
 
 static void go(const char *url, int push);
+static char *read_file(const char *path, int *len);
+static void set_status(const char *s);
+static void show_link(void);
+
+#if WEB_ENGINE
+#include "web.h"
+static int engine;                      // the page engine draws the page (its fonts are on the drive)
+static web_doc_t *doc;
+static void eng_open(const char *s, int len, int is_plain, const char *ctype);
+static void eng_layout(void);
+static void eng_draw(void);
+static void eng_pump(void);
+static int eng_loader_step(void);
+static void eng_picture(const char *data, int len);
+#endif
 
 static void scpy(char *d, const char *s, int n) { if (n <= 0) return; int i = 0; for (; s[i] && i < n - 1; i++) d[i] = s[i]; d[i] = 0; }
 static void scat(char *d, const char *s, int n) { int l = strlen(d); scpy(d + l, s, n - l); }
@@ -611,6 +633,9 @@ static void clamp_scroll(void)
     int max = doc_h - view_h();
     if (scroll > max) scroll = max;
     if (scroll < 0) scroll = 0;
+    max = doc_w - view_w();
+    if (scroll_x > max) scroll_x = max;
+    if (scroll_x < 0) scroll_x = 0;
 }
 
 static int first_box_at(int y)
@@ -782,10 +807,9 @@ static void draw_page(void)
     }
 }
 
-static void draw(void)
+// the frame and everything around the page go on top, so text cut at the edges is hidden
+static void draw_chrome(void)
 {
-    draw_page();
-    // the frame and everything around the page go on top, so text cut at the edges is hidden
     os->bevel(view_x() - 2, view_y() - 2, view_w() + 4 + SB_W, view_h() + 4, 0);
     draw_scrollbar();
     os->fill(0, 0, W, TOOL_H, K_FACE);
@@ -799,6 +823,15 @@ static void draw(void)
     scpy(st, status_text, sizeof(st));
     while (strlen(st) && os->text_width(st, BV_FONT_UI) > W - 16) st[strlen(st) - 1] = 0;
     os->text(7, H - STATUS_H + 3, st, BV_FONT_UI, K_BLACK);
+}
+
+static void draw(void)
+{
+#if WEB_ENGINE
+    if (engine) { eng_draw(); return; }
+#endif
+    draw_page();
+    draw_chrome();
     os->flush();
 }
 
@@ -808,6 +841,9 @@ static void set_status(const char *s) { if (strcmp(status_text, s)) { scpy(statu
 
 static void show_link(void)
 {
+#if WEB_ENGINE
+    if (engine) { set_status(loading ? "Loading..." : "Done"); return; }
+#endif
     if (focus_link >= 0 && focus_link < nlinks) {
         const char *u = links[focus_link];
         set_status(!strncmp(u, "form:", 5) ? "Search box: press Enter to type" : u);
@@ -875,10 +911,16 @@ static int link_at(int x, int y)
 
 // ================================================================ loading, on the second thread
 
-static const char s_home[] =
-    "<title>Home</title><h1>Bevel Browser</h1>"
+static const char s_home_top[] = "<title>Home</title><h1>Bevel Browser</h1>";
+static const char s_home_text[] =
     "<p>A small web browser for a small computer. It shows text, headings, lists and links. It does not run scripts or "
-    "style sheets, so it works best with simple pages.</p>"
+    "style sheets, so it works best with simple pages.</p>";
+#if WEB_ENGINE
+static const char s_home_engine[] =
+    "<p>A small web browser for a small computer. It shows pages with their style sheets, fonts and pictures, and "
+    "sends forms. It does not run scripts yet, so pages that need them may look unfinished.</p>";
+#endif
+static const char s_home[] =
     "<h3>Places that work well</h3><ul>"
     "<li><a href=\"http://frogfind.com/\">FrogFind</a> - search the web; results and pages are simplified for old computers</li>"
     "<li><a href=\"https://text.npr.org/\">NPR text edition</a> - news as plain text</li>"
@@ -891,7 +933,8 @@ static const char s_home[] =
     "<li><a href=\"file:///disk/Documents/Welcome.txt\">Welcome.txt</a> on the drive</li></ul>"
     "<h3>Keys</h3><ul>"
     "<li><b>Tab</b> / <b>Shift+Tab</b>: next / previous link. <b>Enter</b>: follow it</li>"
-    "<li><b>Arrows</b>, <b>PgUp</b>, <b>PgDn</b>, <b>Space</b>: scroll</li>"
+    "<li><b>Arrows</b>, <b>PgUp</b>, <b>PgDn</b>, <b>Space</b>: scroll (<b>Left</b> / <b>Right</b> and <b>Shift</b>+wheel: "
+    "sideways, on wide pages)</li>"
     "<li><b>Ctrl+L</b> or <b>F6</b>: type an address, or words to search for</li>"
     "<li><b>Backspace</b> or <b>Alt+Left</b>: back. <b>Alt+Right</b>: forward. <b>Alt+Home</b>: this page</li>"
     "<li><b>F5</b>: reload. <b>Esc</b>: stop loading</li></ul>"
@@ -904,12 +947,24 @@ static char job_url[URL_MAX];
 static volatile int done_gen;           // non-zero: res holds the answer for that load
 static bv_fetch_result_t res;
 static volatile int cancel, progress;
+#if WEB_ENGINE
+static char job_body[16384];            // a form sent with POST
+static volatile int job_body_len = -1;  // -1: GET
+static const char *go_body;             // for go(): the form to send
+static int go_body_len;
+#endif
 
 static void loader(void *arg)
 {
     (void)arg;
     for (;;) {
-        if (!job_pending || done_gen) { os->sleep_ms(15); continue; }
+        if (!job_pending || done_gen) {
+#if WEB_ENGINE
+            if (engine && eng_loader_step()) continue;      // the files the page wants, in between
+#endif
+            os->sleep_ms(15);
+            continue;
+        }
         char u[URL_MAX];
         __sync_synchronize();
         int gen = job_gen;
@@ -918,6 +973,17 @@ static void loader(void *arg)
         cancel = 0;
         progress = 0;
         bv_fetch_t q = {.url = u, .max_bytes = MAX_PAGE, .cancel = &cancel, .progress = &progress};
+#if WEB_ENGINE
+        static char body[sizeof(job_body)];
+        int blen = job_body_len;
+        if (blen >= 0 && blen <= (int)sizeof(body)) {
+            memcpy(body, job_body, blen);
+            q.method = "POST";
+            q.headers = "Content-Type: application/x-www-form-urlencoded\r\n";
+            q.body = body;
+            q.body_len = blen;
+        }
+#endif
         bv_fetch_result_t r;
         // just after power-on the network may still be coming up: wait for it a little
         for (int tries = 0;; tries++) {
@@ -947,12 +1013,17 @@ static void set_loading(int on)
     dirty = 1;
 }
 
-static void set_page(char *s, int len, int is_plain)
+static void set_page(char *s, int len, int is_plain, const char *ctype)
 {
     free(src);
     src = s; src_len = len; plain = is_plain;
-    scroll = 0; focus_link = -1;
+    scroll = 0; scroll_x = 0; focus_link = -1;
+#if WEB_ENGINE
+    if (engine) eng_open(s, len, is_plain, ctype);
+    else
+#endif
     page_layout(view_w());
+    (void)ctype;
     char t[140];
     snprintf(t, sizeof(t), "%s - Browser", title[0] ? title : url);
     os->win_title(t);
@@ -966,7 +1037,7 @@ static void error_page(const char *msg)
     if (!h) return;
     int n = sprintf(h, "<title>Problem loading page</title><h2>The page could not be shown</h2><p>%s</p><p><code>%s</code></p>"
                        "<p><a href=\"about:home\">Go to the home page</a></p>", msg, url);
-    set_page(h, n, 0);
+    set_page(h, n, 0, NULL);
 }
 
 // the answer arrived (in the window's thread)
@@ -997,9 +1068,13 @@ static void load_done(void)
             } else {
                 // the page is kept in the program's ordinary heap
                 char *copy = malloc(r.len + 1);
-                if (copy) { memcpy(copy, r.body, r.len + 1); set_page(copy, r.len, is_text); }
+                if (copy) { memcpy(copy, r.body, r.len + 1); set_page(copy, r.len, is_text, r.type); }
                 else error_page(os->net_error(BV_NET_NO_MEMORY));
             }
+#if WEB_ENGINE
+        } else if (engine && !strncasecmp(r.type, "image/", 6) && r.status < 400) {
+            eng_picture(r.body, r.len);
+#endif
         } else {
             char m[160];
             snprintf(m, sizeof(m), "This is not a text page (it is \"%.60s\", %d KB). The browser shows text pages only.", r.type, r.len / 1024);
@@ -1060,15 +1135,33 @@ static void go(const char *url_in, int push)
     field_set(u);
 
     if (!strncmp(u, "about:", 6)) {
-        char *h = malloc(sizeof(s_home));
-        if (h) { memcpy(h, s_home, sizeof(s_home)); set_page(h, sizeof(s_home) - 1, 0); }
+        const char *intro = s_home_text;
+#if WEB_ENGINE
+        if (engine) intro = s_home_engine;
+#endif
+        int a = strlen(s_home_top), b = strlen(intro), c = sizeof(s_home);
+        char *h = malloc(a + b + c);
+        if (h) {
+            memcpy(h, s_home_top, a); memcpy(h + a, intro, b); memcpy(h + a + b, s_home, c);
+            set_page(h, a + b + c - 1, 0, NULL);
+        }
     } else if (!strncmp(u, "file://", 7)) {
         int n = 0;
         char *body = read_file(u + 7, &n);
         if (!body) error_page("There is no such file on the drive.");
-        else set_page(body, n, !(ext_is(u, "htm") || ext_is(u, "html")));
+#if WEB_ENGINE
+        else if (engine && (ext_is(u, "png") || ext_is(u, "jpg") || ext_is(u, "jpeg") || ext_is(u, "gif") || ext_is(u, "bmp"))) {
+            eng_picture(body, n);
+            free(body);
+        }
+#endif
+        else set_page(body, n, !(ext_is(u, "htm") || ext_is(u, "html")), NULL);
     } else {
         scpy(job_url, u, sizeof(job_url));
+#if WEB_ENGINE
+        if (go_body) { memcpy(job_body, go_body, go_body_len); job_body_len = go_body_len; }
+        else job_body_len = -1;
+#endif
         __sync_synchronize();
         job_pending = 1;
         set_loading(1);
@@ -1090,6 +1183,354 @@ static void stop(void)
 static void back(void) { if (hpos > 0) { hpos--; go(hist[hpos], 0); } }
 static void forward(void) { if (hpos < hlen - 1) { hpos++; go(hist[hpos], 0); } }
 static void reload(void) { if (loading) stop(); else { char u[URL_MAX]; scpy(u, url, sizeof(u)); go(u, 0); } }
+
+#if WEB_ENGINE
+// ================================================================ the page engine (P4)
+
+// The files a page wants (style sheets, pictures): the window asks, the loader fetches them one at a
+// time between pages and decodes the pictures, the window hands the answers to the engine. Each is
+// tagged with the page it is for; the answers for a page that was left are thrown away.
+#define RQ_N 32
+typedef struct { int id, kind, gen; char url[URL_MAX]; } rq_t;
+typedef struct { int id, kind, gen, os_mem; char *data; int len; web_image_t *img; } rr_t;
+static rq_t rq[RQ_N];
+static volatile unsigned rq_in, rq_out;     // the window adds requests, the loader takes them
+static rr_t rr[RQ_N];
+static volatile unsigned rr_in, rr_out;     // the loader adds answers, the window takes them
+static volatile int res_gen;                // the page whose files are wanted
+static volatile int rcancel;
+static int res_waiting, res_shown = -1;     // asked for and not answered yet
+static int relayout;
+static uint32_t relayout_at;
+static char *img_page; static int img_page_len;   // a picture opened as the page: its bytes
+static char refresh_url[URL_MAX];           // <meta http-equiv="refresh">
+static uint32_t refresh_at;
+static int refresh_on;
+static web_node_t *hover;
+static int page_ver;            // bumped when the page's picture changes other than by scrolling
+
+static int eng_busy(void) { return res_waiting > 0 || relayout || refresh_on; }
+
+// on the loader thread: one file the page wants. 0 if there was nothing to do.
+static int eng_loader_step(void)
+{
+    if (rq_out == rq_in || rr_in - rr_out >= RQ_N) return 0;
+    __sync_synchronize();
+    rq_t q = rq[rq_out % RQ_N];
+    rr_t a = {q.id, q.kind, q.gen, 0, NULL, 0, NULL};
+    rcancel = 0;
+    __sync_synchronize();
+    if (q.gen == res_gen) {
+        char *body = NULL;
+        int len = 0, os_mem = 0;
+        if (!strncmp(q.url, "file://", 7)) body = read_file(q.url + 7, &len);
+        else {
+            bv_fetch_t f = {.url = q.url, .max_bytes = q.kind == WEB_RES_CSS ? 1024 * 1024 : 4 * 1024 * 1024, .cancel = &rcancel};
+            bv_fetch_result_t r;
+            os->fetch(&f, &r);
+            os->free(r.headers);
+            if (r.status >= 200 && r.status < 300 && r.body) { body = r.body; len = r.len; os_mem = 1; }
+            else os->free(r.body);
+        }
+        if (body && q.kind == WEB_RES_IMAGE) {
+            if (q.gen == res_gen) a.img = web_image_decode(body, len);
+            if (os_mem) os->free(body); else free(body);
+        } else {
+            a.data = body; a.len = len; a.os_mem = os_mem;
+        }
+    }
+    rr[rr_in % RQ_N] = a;
+    __sync_synchronize();
+    rr_in++;
+    rq_out++;
+    return 1;
+}
+
+static void eng_layout(void)
+{
+    if (!doc) return;
+    doc_h = web_layout(doc, view_w(), view_h());
+    doc_w = web_doc_width(doc);
+    laid_w = view_w();
+    clamp_scroll();
+}
+
+// a link to a part of the page (url#part): scroll it to the top
+static int eng_scroll_to(const char *u)
+{
+    const char *h = strchr(u, '#');
+    web_node_t *n = h ? web_by_id(doc, h + 1) : NULL;
+    int x, y, w, hh;
+    if (!n || !web_rect(doc, n, &x, &y, &w, &hh)) return 0;
+    scroll = y - 4;
+    clamp_scroll();
+    dirty = 1;
+    return 1;
+}
+
+static void eng_open(const char *s, int len, int is_plain, const char *ctype)
+{
+    if (doc) web_free(doc);
+    doc = NULL; hover = NULL;
+    res_gen++;
+    rcancel = 1;                // the files of the page before are not wanted any more
+    res_waiting = 0; relayout = 0; refresh_on = 0; doc_w = 0;
+    free(img_page); img_page = NULL;
+    doc = web_load(s, len, url, ctype, is_plain);
+    page_ver++;
+    if (!doc) { set_status(os->net_error(BV_NET_NO_MEMORY)); return; }
+    const char *t = web_title(doc);
+    scpy(title, t ? t : "", sizeof(title));
+    eng_layout();
+    int delay = 0;
+    const char *to = web_refresh(doc, &delay);
+    if (to && delay >= 0 && delay <= 600) {
+        scpy(refresh_url, to, sizeof(refresh_url));
+        refresh_at = os->ticks_ms() + delay * 1000;
+        refresh_on = 1;
+    }
+    frag_hold = eng_scroll_to(url);
+}
+
+// a picture as the page: a page that shows it, with the bytes at hand for its one request
+static void eng_picture(const char *data, int len)
+{
+    char esc[URL_MAX * 3];
+    int k = 0;
+    for (const char *c = url; *c && k < (int)sizeof(esc) - 4; c++) {
+        if (*c == '"' || *c == '<' || *c == '>' || *c == '&') k += snprintf(esc + k, 4, "%%%02X", (unsigned char)*c);
+        else esc[k++] = *c;
+    }
+    esc[k] = 0;
+    const char *name = strrchr(esc, '/');
+    name = name && name[1] ? name + 1 : esc;
+    char *h = malloc(2 * sizeof(esc) + 200);
+    if (!h) return;
+    int n = sprintf(h, "<title>%s</title><body style=\"margin:0;padding:8px;background:#303030;text-align:center\">"
+                       "<img src=\"%s\" style=\"max-width:100%%\">", name, esc);
+    set_page(h, n, 0, "text/html");
+    img_page = malloc(len);
+    if (img_page) { memcpy(img_page, data, len); img_page_len = len; }
+}
+
+// in the window's loop: answers to the engine, the engine's new requests to the loader
+static void eng_pump(void)
+{
+    while (rr_out != rr_in) {
+        __sync_synchronize();
+        rr_t a = rr[rr_out % RQ_N];
+        __sync_synchronize();
+        rr_out++;
+        if (doc && a.gen == res_gen) {
+            res_waiting--;
+            if (a.kind == WEB_RES_CSS) web_resource_css(doc, a.id, a.data, a.len);
+            else { web_resource_image(doc, a.id, a.img); a.img = NULL; }
+            relayout = 1;
+        }
+        if (a.data) { if (a.os_mem) os->free(a.data); else free(a.data); }
+        if (a.img) web_image_free(a.img);
+    }
+    while (doc && rq_in - rq_out < RQ_N) {
+        int id, kind;
+        char u[URL_MAX];
+        if (!web_next_request(doc, &id, u, sizeof(u), &kind)) break;
+        if (img_page && kind == WEB_RES_IMAGE && !strcmp(u, url)) {
+            web_resource_image(doc, id, web_image_decode(img_page, img_page_len));
+            free(img_page); img_page = NULL;
+            relayout = 1;
+            continue;
+        }
+        if (strncmp(u, "http://", 7) && strncmp(u, "https://", 8) && strncmp(u, "file://", 7)) {
+            if (kind == WEB_RES_CSS) web_resource_css(doc, id, NULL, 0);
+            else web_resource_image(doc, id, NULL);
+            continue;
+        }
+        rq_t *q = &rq[rq_in % RQ_N];
+        q->id = id; q->kind = kind; q->gen = res_gen;
+        scpy(q->url, u, sizeof(q->url));
+        __sync_synchronize();
+        rq_in++;
+        res_waiting++;
+    }
+    // lay the page out again as its files come: when the last one is in, and every half second before
+    if (relayout && (!res_waiting || os->ticks_ms() - relayout_at > 500)) {
+        relayout = 0;
+        relayout_at = os->ticks_ms();
+        eng_layout();
+        if (frag_hold) eng_scroll_to(url);
+        page_ver++;
+        dirty = 1;
+    }
+    if (res_waiting != res_shown && !loading) {
+        res_shown = res_waiting;
+        if (res_waiting) {
+            char m[64];
+            snprintf(m, sizeof(m), "Loading the page's files: %d to go", res_waiting);
+            set_status(m);
+        } else show_link();
+    }
+    if (refresh_on && !loading && (int32_t)(os->ticks_ms() - refresh_at) >= 0) {
+        refresh_on = 0;
+        char u[URL_MAX];
+        scpy(u, refresh_url, sizeof(u));
+        free(hist[hpos]);       // the new page takes this one's place in the history
+        hist[hpos] = sdup(u);
+        go(u, 0);
+    }
+}
+
+// The page goes on the true-colour layer, which shows through the canvas wherever the canvas holds the
+// layer's key: a byte the RGB222 palette cannot make, which the whole canvas is set to when the layer is
+// made. The frame is drawn on the canvas as in the text view, with the page's area left at the key.
+static int ov_key = -1;         // the key; -1: not known yet (a new canvas)
+
+static void eng_draw(void)
+{
+    if (doc) eng_layout();      // nothing to do unless something changed
+    int vx = view_x(), vy = view_y(), vw = view_w(), vh = view_h();
+    int w16, h16, w8, h8;
+    uint16_t *fb = os->canvas16(&w16, &h16);
+    uint8_t *cv = os->canvas(&w8, &h8);
+    int fresh = ov_key < 0;
+    if (fresh && cv) ov_key = cv[0] >= 0x40 ? cv[0] : 0x40;
+    // the page first, so the frame never uncovers an old picture of it; only when it changed (typing
+    // an address or the status line leave it alone)
+    static uintptr_t last[10];
+    uintptr_t now[10] = {(uintptr_t)doc, (uintptr_t)(doc ? web_focus(doc) : NULL), scroll, scroll_x, vx, vy, vw, vh, doc_h, page_ver};
+    if (fresh || memcmp(now, last, sizeof(now))) {
+        memcpy(last, now, sizeof(now));
+        if (fb && vw > 0 && vh > 0 && vx + vw <= w16 && vy + vh <= h16) {
+            if (doc) web_paint(doc, fb, w16, vx, vy, vw, vh, scroll_x, scroll);
+            else for (int y = vy; y < vy + vh; y++) for (int x = vx; x < vx + vw; x++) fb[y * w16 + x] = 0xFFFF;
+            os->flush16_rect(vx, vy, vw, vh);
+        }
+    }
+    os->fill(vx - 2, vy - 2, vw + 4 + SB_W, vh + 4, K_WHITE);
+    draw_chrome();
+    if (fb && cv) for (int y = vy; y < vy + vh && y < h8; y++) memset(cv + y * w8 + vx, ov_key, vw);
+    os->flush();
+}
+
+static web_node_t *eng_at(int x, int y)
+{
+    if (!doc || x < view_x() || x >= view_x() + view_w() || y < view_y() || y >= view_y() + view_h()) return NULL;
+    return web_hit(doc, x - view_x() + scroll_x, y - view_y() + scroll);
+}
+
+// what an element does, in the status line
+static void eng_describe(web_node_t *n)
+{
+    web_node_t *ctl;
+    switch (n ? web_control(doc, n, &ctl) : WEB_CTL_NONE) {
+    case WEB_CTL_TEXT: case WEB_CTL_PASSWORD: case WEB_CTL_TEXTAREA: set_status("A text field: click it (or Enter) to type"); return;
+    case WEB_CTL_CHECK: case WEB_CTL_RADIO: set_status("A choice: click it (or Enter) to change it"); return;
+    case WEB_CTL_SELECT: set_status("A list: click it (or Enter) for its next choice"); return;
+    case WEB_CTL_SUBMIT: set_status("Sends the form"); return;
+    case WEB_CTL_BUTTON: case WEB_CTL_RESET: set_status("This button needs scripts, which the browser does not run yet"); return;
+    }
+    char u[URL_MAX];
+    if (n && web_link(doc, n, u, sizeof(u))) set_status(u);
+    else show_link();
+}
+
+static void eng_hover(int x, int y)
+{
+    web_node_t *n = eng_at(x, y);
+    if (n == hover) return;
+    hover = n;
+    eng_describe(n);
+}
+
+static void go_post(const char *u, const char *body, int len)
+{
+    if (len >= (int)sizeof(job_body)) { set_status("The form is too large to send"); return; }
+    go_body = body;
+    go_body_len = len;
+    go(u, 1);
+    go_body = NULL;
+}
+
+static void eng_submit(web_node_t *ctl)
+{
+    char u[URL_MAX], *body = NULL;
+    int len = 0;
+    int m = web_form_submit(doc, ctl, u, sizeof(u), &body, &len);
+    if (m == WEB_POST) go_post(u, body ? body : "", len);
+    else if (m == WEB_GET) go(u, 1);
+    free(body);
+}
+
+// a click on an element, or Enter on the one with the focus
+static void eng_activate(web_node_t *n)
+{
+    if (!doc || !n) return;
+    web_node_t *ctl;
+    int k = web_control(doc, n, &ctl);
+    if (k != WEB_CTL_NONE) { web_set_focus(doc, ctl); dirty = 1; }
+    switch (k) {
+    case WEB_CTL_TEXT: case WEB_CTL_PASSWORD: case WEB_CTL_TEXTAREA: {
+        char buf[URL_MAX];
+        const char *v = web_control_value(doc, ctl);
+        scpy(buf, v ? v : "", sizeof(buf));
+        draw();
+        if (!os->input_box(k == WEB_CTL_PASSWORD ? "Password" : "Text", "The text for this field:", buf, sizeof(buf))) return;
+        web_control_set(doc, ctl, buf);
+        page_ver++;
+        dirty = 1;
+        // a form with one line to type in is sent when it is typed, as Enter does
+        if (k != WEB_CTL_TEXTAREA && web_form_fields(doc, ctl) == 1) eng_submit(ctl);
+        return;
+    }
+    case WEB_CTL_CHECK: case WEB_CTL_RADIO: case WEB_CTL_SELECT:
+        web_control_click(doc, ctl);
+        page_ver++;
+        return;
+    case WEB_CTL_SUBMIT: eng_submit(ctl); return;
+    case WEB_CTL_BUTTON: case WEB_CTL_RESET: eng_describe(n); return;
+    }
+    char u[URL_MAX];
+    if (!web_link(doc, n, u, sizeof(u))) return;
+    if (!strncasecmp(u, "javascript:", 11)) { set_status("This link needs scripts, which the browser does not run yet"); return; }
+    if (!strncasecmp(u, "mailto:", 7)) { set_status("The browser cannot send e-mail"); return; }
+    // another part of this page: no need to load it again
+    const char *h = strchr(u, '#'), *uh = strchr(url, '#');
+    int base = uh ? (int)(uh - url) : (int)strlen(url);
+    if (h && (int)(h - u) == base && !strncmp(u, url, base)) {
+        scpy(url, u, sizeof(url));
+        if (focus != F_URL) field_set(url);
+        eng_scroll_to(u);
+        frag_hold = 0;
+        return;
+    }
+    go(u, 1);
+}
+
+static int eng_key(const bv_event_t *e)
+{
+    if (!doc) return 0;
+    switch (e->key) {
+    case BV_K_TAB: {
+        web_node_t *n = web_focus_next(doc, (e->mods & BV_MOD_SHIFT) ? -1 : 1, scroll, scroll + view_h());
+        if (!n) return 1;
+        web_set_focus(doc, n);
+        int x, y, w, h;
+        if (web_rect(doc, n, &x, &y, &w, &h)) {
+            if (y < scroll + 4 || y + h > scroll + view_h() - 4) scroll = y - view_h() / 3;
+            if (x < scroll_x || x + w > scroll_x + view_w()) scroll_x = x - 8;
+            frag_hold = 0;
+            clamp_scroll();
+        }
+        eng_describe(n);
+        dirty = 1;
+        return 1;
+    }
+    case BV_K_ENTER: case BV_K_KP_ENTER: eng_activate(web_focus(doc)); return 1;
+    case BV_K_LEFT: scroll_x -= 40; clamp_scroll(); dirty = 1; return 1;
+    case BV_K_RIGHT: scroll_x += 40; clamp_scroll(); dirty = 1; return 1;
+    }
+    return 0;
+}
+#endif
 
 // ================================================================ input
 
@@ -1126,7 +1567,7 @@ static void command(int cmd)
     }
 }
 
-static void scroll_by(int dy) { scroll += dy; clamp_scroll(); dirty = 1; }
+static void scroll_by(int dy) { scroll += dy; frag_hold = 0; clamp_scroll(); dirty = 1; }
 
 static int field_key(const bv_event_t *e)
 {
@@ -1178,6 +1619,9 @@ static void key(const bv_event_t *e)
     if (e->key == BV_K_ESC && loading) { stop(); return; }
     if (focus == F_URL) { field_key(e); return; }
     if (ctrl || alt) return;
+#if WEB_ENGINE
+    if (engine && eng_key(e)) return;
+#endif
     int page = view_h() - 30;
     switch (e->key) {
     case BV_K_UP: scroll_by(-30); break;
@@ -1205,7 +1649,10 @@ static void key(const bv_event_t *e)
 
 // the pointer: buttons, the address, the scroll bar, links; dragging the page scrolls it (for touch)
 static enum { M_NONE, M_BUTTON, M_THUMB, M_PAGE } mdrag;
-static int press_x, press_y, press_scroll, press_link, dragged;
+static int press_x, press_y, press_scroll, press_scroll_x, press_link, dragged;
+#if WEB_ENGINE
+static web_node_t *press_node;
+#endif
 
 static void mouse_down(int x, int y, int clicks)
 {
@@ -1234,8 +1681,11 @@ static void mouse_down(int x, int y, int clicks)
         return;
     }
     mdrag = M_PAGE;
-    press_x = x; press_y = y; press_scroll = scroll; dragged = 0;
+    press_x = x; press_y = y; press_scroll = scroll; press_scroll_x = scroll_x; dragged = 0;
     press_link = link_at(x, y);
+#if WEB_ENGINE
+    press_node = engine ? eng_at(x, y) : NULL;
+#endif
 }
 
 static void mouse_move(int x, int y, int buttons)
@@ -1248,10 +1698,13 @@ static void mouse_move(int x, int y, int buttons)
     }
     if (mdrag == M_PAGE) {
         if (!dragged && (y - press_y > 8 || press_y - y > 8 || x - press_x > 8 || press_x - x > 8)) dragged = 1;
-        if (dragged) { scroll = press_scroll - (y - press_y); clamp_scroll(); dirty = 1; }
+        if (dragged) { scroll = press_scroll - (y - press_y); scroll_x = press_scroll_x - (x - press_x); frag_hold = 0; clamp_scroll(); dirty = 1; }
         return;
     }
     if (!buttons) {     // hovering: the link under the pointer in the status line
+#if WEB_ENGINE
+        if (engine) { if (focus == F_VIEW) eng_hover(x, y); return; }
+#endif
         int hit = link_at(x, y);
         if (hit >= 0 && hit != focus_link && focus == F_VIEW) { focus_link = hit; show_link(); dirty = 1; }
     }
@@ -1266,6 +1719,10 @@ static void mouse_up(int x, int y)
         if (i >= 0 && x >= btns[i].x && x < btns[i].x + btns[i].w && y >= 3 && y < 27) {
             if (i == B_BACK) back(); else if (i == B_FWD) forward(); else if (i == B_RELOAD) reload(); else go("about:home", 1);
         }
+#if WEB_ENGINE
+    } else if (engine) {
+        if (mdrag == M_PAGE && !dragged && press_node && press_node == eng_at(x, y)) eng_activate(press_node);
+#endif
     } else if (mdrag == M_PAGE && !dragged && press_link >= 0 && press_link == link_at(x, y)) {
         focus_link = press_link;
         follow(press_link);
@@ -1277,6 +1734,16 @@ static void resized(int w, int h)
 {
     if (os->canvas_resize(w, h)) return;
     W = w; H = h;
+#if WEB_ENGINE
+    if (engine) {
+        ov_key = -1;            // a new canvas: the layer is made again, with a key of its own
+        // the engine keeps the place itself if nothing moved; otherwise keep the reading position roughly
+        int frac = doc_h > 0 ? (int)((unsigned)scroll * 1000u / (unsigned)doc_h) : 0;
+        int old_h = doc_h;
+        eng_layout();
+        if (doc_h != old_h) scroll = doc_h / 1000 * frac + doc_h % 1000 * frac / 1000;
+    } else
+#endif
     if (src && view_w() != laid_w) {
         // keep the reading position roughly where it was
         int frac = doc_h > 0 ? (int)((unsigned)scroll * 1000u / (unsigned)doc_h) : 0;  // no 64-bit division: the S3 cannot link it
@@ -1303,13 +1770,23 @@ int app_main(const bevel_api_t *api, const char *arg)
     os->win_menu(s_menu);
     if (os->win_open("Browser", W, H)) return 1;
     os->single_instance();
-    if (os->thread_start(loader, NULL, 12288)) { os->msgbox("Browser", "The browser could not start its loader.", BV_MB_OK); return 1; }
+#if WEB_ENGINE
+    // the page engine needs its fonts; without them the page is shown as text
+    engine = web_init("/disk/System/Fonts") == 0;
+    if (!engine) os->log("[browser] no fonts in /disk/System/Fonts: text view\n");
+#endif
+    // the loader decodes pictures for the engine (PNG's inflate tables are on the stack)
+    if (os->thread_start(loader, NULL, 32768)) { os->msgbox("Browser", "The browser could not start its loader.", BV_MB_OK); return 1; }
     // started with no address: the program's own path is the argument then
     go(arg && arg[0] && !ext_is(arg, "elf") ? arg : "about:home", 1);
     uint32_t last_tick = 0;
     while (!quit) {
         bv_event_t ev;
-        if (os->event(&ev, loading ? 30 : 200)) {
+        int busy = loading;
+#if WEB_ENGINE
+        if (engine) busy |= eng_busy();
+#endif
+        if (os->event(&ev, busy ? 30 : 200)) {
             do {
                 switch (ev.type) {
                 case BV_CLOSE: quit = 1; break;
@@ -1317,7 +1794,10 @@ int app_main(const bevel_api_t *api, const char *arg)
                 case BV_MOUSE_DOWN: if (ev.button & 1) mouse_down(ev.x, ev.y, ev.repeat); break;
                 case BV_MOUSE_MOVE: mouse_move(ev.x, ev.y, ev.button); break;
                 case BV_MOUSE_UP: mouse_up(ev.x, ev.y); break;
-                case BV_WHEEL: scroll_by(-BV_WHEEL_STEPS(&ev) * 45); break;
+                case BV_WHEEL:
+                    if (ev.mods & BV_MOD_SHIFT) { scroll_x -= BV_WHEEL_STEPS(&ev) * 45; clamp_scroll(); dirty = 1; }
+                    else scroll_by(-BV_WHEEL_STEPS(&ev) * 45);
+                    break;
                 case BV_RESIZE: resized(ev.x, ev.y); break;
                 case BV_COMMAND: command(ev.x); break;
                 case BV_OPEN: { char p[URL_MAX]; while (os->open_next(p, sizeof(p))) go(p, 1); break; }
@@ -1325,6 +1805,9 @@ int app_main(const bevel_api_t *api, const char *arg)
             } while (!quit && os->event(&ev, 0));
         }
         if (done_gen) load_done();
+#if WEB_ENGINE
+        if (engine) eng_pump();
+#endif
         if (loading && os->ticks_ms() - last_tick > 300) {
             last_tick = os->ticks_ms();
             char s[64];

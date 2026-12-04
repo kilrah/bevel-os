@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Build every apps/<Name>.c into disk/Apps/<target>/<Name>.elf (a position-independent ELF for the
-# loader). An app needs nothing but apps/bevel.h (Player.c also third_party/minimp3). Run from a
-# shell where ESP-IDF is active, so the toolchain is on the PATH; the target only picks the compiler.
+# loader). An app needs nothing but apps/bevel.h (Player.c also third_party/minimp3, and the P4's Browser.c
+# the page engine in apps/web with third_party/stb). Run from a shell where ESP-IDF is active, so the
+# toolchain is on the PATH; the target only picks the compiler.
 #   tools/build_apps.sh            -> esp32p4 (RISC-V, the JC1060P470-V2 board)
 #   tools/build_apps.sh esp32s3    -> the ESP32-S3 VGA devkit (Xtensa)
 TARGET=${1:-esp32p4}
@@ -39,9 +40,15 @@ for src in apps/*.c; do
     Browser) FLAGS="-Wno-format-truncation" ;;
     *) FLAGS="" ;;
   esac
+  # the P4's browser has the page engine (apps/web, with third_party/stb): layout and painting want -O2
+  MORE=""
+  if [ "$name" = "Browser" ] && [ "$TARGET" = "esp32p4" ]; then
+    FLAGS="$FLAGS -O2 -Wno-unused-function -DWEB_ENGINE=1 -Iapps/web -Ithird_party/stb"
+    MORE="apps/web/*.c"
+  fi
   $CC $ARCH -Os $FLAGS -Wall -fPIC -shared -nostartfiles -nostdlib -e bevel_entry $DEFINES \
       -fdata-sections -ffunction-sections -Wl,--gc-sections -fvisibility=hidden \
-      -Wl,--strip-all -Wl,--strip-debug -Iapps apps/crt.c "$src" $LIBS -o "$out" || exit 1
+      -Wl,--strip-all -Wl,--strip-debug -Iapps apps/crt.c "$src" $MORE $LIBS -o "$out" || exit 1
   $STRIP --strip-unneeded --remove-section=.comment --remove-section=.dynamic $EXTRA "$out"
   printf "%-14s %6d bytes\n" "$name.elf" "$(wc -c < "$out")"
 done

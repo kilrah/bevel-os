@@ -215,10 +215,19 @@ C and a little assembly). The full description is in [docs/OS-REPORT.md](docs/OS
 - **Wi-Fi and browser** (`main/net.c`, `main/app_net.c`, `apps/Browser.c`): the radio starts
   only when the Network panel is opened or a network is saved. The browser is a loadable program
   (the desktop icon starts `/disk/Apps/Browser.elf`); it fetches through the program interface's
-  `fetch` (HTTP and HTTPS, any method, redirects followed), and lays out HTML as text: headings,
-  lists, links, preformatted text and simple search forms, pages up to 2 MB. No images, scripts or
-  style sheets yet. Its window uses the interface's resizable frame, menu bar, input box and
-  clipboard (program interface version 6).
+  `fetch` (HTTP and HTTPS, any method, redirects followed), pages up to 2 MB. Its window uses the
+  interface's resizable frame, menu bar, input box and clipboard (program interface version 6).
+  On the P4 the page is drawn by the page engine in `apps/web/` (built into `Browser.elf`): an HTML
+  parser, the CSS cascade (selectors, custom properties, `calc()`, media queries), block, inline,
+  float, flex, table and positioned layout, TrueType text (Noto fonts in `/disk/System/Fonts`), PNG,
+  JPEG, GIF and BMP pictures, and forms sent with GET or POST, painted in true colour on the
+  window's RGB565 layer. The style sheets and pictures a page needs are fetched, and decoded, by
+  the program's second thread. On the S3 (no true-colour layer) the browser lays HTML out as text:
+  headings, lists, links, preformatted text and simple search forms.
+- **Bundled files** (`main/storage.c`, `tools/pack_bundle.py`): the programs, sample files and fonts
+  the firmware puts on the drive are zlib-compressed at build time and inflated by the
+  decompressor in the chip's ROM as they are written, which saves about 600 KB of the app
+  partition.
 - **Serial channel** (`main/serial.c`, `tools/bv.py`): a command line on the COM port (USB on the P4, 2 Mbaud on the S3)
   for framebuffer dumps (a PNG in 0.4 s), key and mouse injection, benchmarks and file upload.
   This is how the agent saw and tested the screen.
@@ -399,8 +408,11 @@ To rebuild `Doom.elf` from source: `tools/build_doom.sh esp32s3` or `tools/build
   DVD reached about 770 KB/s on the P4, and a floppy reads at about 25 KB/s, the drive's own speed.
   Audio CDs are not mounted (they have no files): the Player plays them. A floppy disk is not
   formatted from the OS.
-- **The browser is text only:** no images, JavaScript, style sheets or form POSTs. Google search
-  needs JavaScript and fails; typing words in the address bar searches FrogFind instead.
+- **The browser runs no JavaScript:** pages built by scripts (Google search, WLED's own web page)
+  show only what their HTML has; typing words in the address bar searches FrogFind instead. On the
+  S3 it is text only (no pictures or style sheets). Text fields are filled in through a dialog, a
+  list choice moves to the next option on each click, SVG pictures are not drawn, and a page's
+  files are fetched one at a time.
 - **The Wi-Fi password is stored in plain text** on the drive (`/disk/System/wifi.ini`).
 - **Loadable apps** get a canvas, events, files and a message box, but cannot create toolkit
   widgets. An app that faults inside an OS call (for example, a bad pointer passed to a file call)

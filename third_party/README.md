@@ -15,6 +15,28 @@ folder was left out to save space.
   `Doom.elf` as a whole is therefore covered by the GPL v2, and its complete source is in this
   repository (this folder, `apps/doom/`, `apps/crt.c`, `apps/bevel.h` and the build script).
 
+## stb
+
+`third_party/stb/` holds two unchanged single-file libraries from
+[nothings/stb](https://github.com/nothings/stb): `stb_truetype.h` v1.28 (draws the browser's
+TrueType fonts) and `stb_image.h` v2.34 (decodes the browser's PNG, JPEG, GIF and BMP pictures).
+
+- Licence: **public domain** (or MIT, at your choice; the text is at the end of each file).
+- Built into the P4's `Browser.elf` by the page engine in `apps/web/` (`font.c` and `image.c`).
+
+## Noto fonts
+
+`disk/System/Fonts/Sans.ttf`, `Sans-Bold.ttf` and `Mono.ttf` are Noto Sans, Noto Sans Bold and
+Noto Sans Mono from [notofonts/latin-greek-cyrillic](https://github.com/notofonts/latin-greek-cyrillic),
+cut down with fontTools to Latin, Greek, Cyrillic, punctuation, currency, arrows, maths, box
+drawing and common symbols, without hinting or OpenType layout tables, so the three fit in about
+290 KB.
+
+- Licence: **SIL Open Font License 1.1** (`disk/System/Fonts/OFL.txt`, which the firmware also puts
+  on the drive next to the fonts). The fonts carry no reserved font names.
+- On the P4 the firmware carries them (compressed) and writes them to `/disk/System/Fonts`, where
+  the browser's page engine reads them.
+
 ## Not included
 
 - **DOOM1.WAD** (the shareware game data, id Software). It is not committed. `tools/fetch_doom.sh`

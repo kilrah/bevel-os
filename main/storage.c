@@ -2,6 +2,8 @@
 // On boards with a card slot, a microSD card in it appears as the folder /disk/SD (a second FAT
 // mount inside the first), so Files, the file dialogs and loaded apps reach it without knowing about it.
 #include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
 #include <string.h>
 #include <sys/stat.h>
 #include "esp_vfs_fat.h"
@@ -9,6 +11,7 @@
 #include "esp_log.h"
 #include "esp_heap_caps.h"
 #include "esp_app_desc.h"
+#include "miniz.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
@@ -34,13 +37,44 @@ static TaskHandle_t s_sd_task;
 static SemaphoreHandle_t s_sd_eject_done;
 #endif
 
-static void restore_file(const char *path, const char *data, size_t len, bool if_differs)
+// The files the firmware carries are compressed (tools/pack_bundle.py): their size (4 bytes,
+// little-endian), then a zlib stream. They are inflated straight into the file with the decompressor in
+// the chip's ROM, through its 32 KB window, so even the largest needs no more memory than that.
+static void restore_file(const char *path, const uint8_t *packed, const uint8_t *end, bool if_differs)
 {
+    size_t len = packed[0] | packed[1] << 8 | packed[2] << 16 | (size_t)packed[3] << 24;
     struct stat st;
     if (stat(path, &st) == 0 && (!if_differs || ((size_t)st.st_size == len && !s_new_firmware))) return;
-    FILE *f = fopen(path, "wb");
-    if (f) { fwrite(data, 1, len, f); fclose(f); }
+    tinfl_decompressor *r = malloc(sizeof(*r));
+    uint8_t *win = malloc(TINFL_LZ_DICT_SIZE);
+    FILE *f = r && win ? fopen(path, "wb") : NULL;
+    bool ok = false;
+    if (f) {
+        tinfl_init(r);
+        const uint8_t *in = packed + 4;
+        size_t pos = 0, written = 0;
+        for (;;) {
+            size_t in_n = end - in, out_n = TINFL_LZ_DICT_SIZE - pos;
+            tinfl_status st2 = tinfl_decompress(r, in, &in_n, win, win + pos, &out_n, TINFL_FLAG_PARSE_ZLIB_HEADER);
+            in += in_n;
+            if (out_n && fwrite(win + pos, 1, out_n, f) != out_n) break;
+            written += out_n;
+            pos = (pos + out_n) & (TINFL_LZ_DICT_SIZE - 1);
+            if (st2 == TINFL_STATUS_DONE) { ok = written == len; break; }
+            if (st2 != TINFL_STATUS_HAS_MORE_OUTPUT) break;
+        }
+        fclose(f);
+        // a half-written program is worse than none: the next start puts it back
+        if (!ok) { ESP_LOGE("disk", "could not restore %s", path); unlink(path); }
+    }
+    free(win);
+    free(r);
 }
+
+// a packed file the build embedded (main/CMakeLists.txt): Doom.elf is _binary_Doom_elf_z_start...
+#define PACKED(sym) \
+    extern const uint8_t sym##_start[] asm("_binary_" #sym "_z_start"); \
+    extern const uint8_t sym##_end[] asm("_binary_" #sym "_z_end")
 
 bool storage_init(void)
 {
@@ -56,8 +90,7 @@ bool storage_init(void)
     else {
         // A blank drive (first boot, or reformatted after a power cut damaged it) gets its
         // folders and the welcome file back, so the OS always comes up usable.
-        extern const char welcome_start[] asm("_binary_Welcome_txt_start");
-        extern const char welcome_end[] asm("_binary_Welcome_txt_end");
+        PACKED(Welcome_txt);
         struct stat st;
         // Each firmware build stamps the drive; a different stamp means the bundled programs
         // on the drive may be older than the ones in this firmware.
@@ -72,7 +105,7 @@ bool storage_init(void)
         boot_sub(BOOT_STAGE_DRIVE, 3, 7, "folders");
         mkdir(DISK_ROOT "/Documents", 0777);
         if (blank) {
-            restore_file(DISK_ROOT "/Documents/Welcome.txt", welcome_start, welcome_end - welcome_start, false);
+            restore_file(DISK_ROOT "/Documents/Welcome.txt", Welcome_txt_start, Welcome_txt_end, false);
         }
         mkdir(DISK_ROOT "/Pictures", 0777);
         mkdir(DISK_ROOT "/Music", 0777);
@@ -88,12 +121,11 @@ bool storage_init(void)
         // One block of the boot bar per program: after a firmware update these are rewritten, which
         // is the part of the boot the user notices (Doom.elf alone is most of a megabyte).
         #define BUNDLED(sym, file) do { \
-            extern const char sym##_start[] asm("_binary_" #sym "_elf_start"); \
-            extern const char sym##_end[] asm("_binary_" #sym "_elf_end"); \
+            PACKED(sym##_elf); \
             char what[32]; \
             snprintf(what, sizeof(what), "restoring %s", #file); \
             boot_sub(BOOT_STAGE_DRIVE, k < 7 ? k + 1 : 7, 7, what); k++; \
-            restore_file(DISK_ROOT "/Apps/" file, sym##_start, sym##_end - sym##_start, true); } while (0)
+            restore_file(DISK_ROOT "/Apps/" file, sym##_elf_start, sym##_elf_end, true); } while (0)
         int k = 3;      // "folders" was block 3, so the programs are blocks 4..7 of the drive stage
         BUNDLED(Snake, "Snake.elf");
         BUNDLED(Hello, "Hello.elf");
@@ -105,20 +137,28 @@ bool storage_init(void)
         BUNDLED(Browser, "Browser.elf");    // the web browser (apps/Browser.c)
 #if CONFIG_IDF_TARGET_ESP32P4
         BUNDLED(WLED, "WLED.elf");          // LED strips on the expansion header (apps/wled)
+        // the browser's page engine draws with these (apps/web/font.c); kept current like the programs
+        mkdir(DISK_ROOT "/System/Fonts", 0777);
+        PACKED(Sans_ttf);
+        PACKED(Sans_Bold_ttf);
+        PACKED(Mono_ttf);
+        PACKED(OFL_txt);
+        restore_file(DISK_ROOT "/System/Fonts/Sans.ttf", Sans_ttf_start, Sans_ttf_end, true);
+        restore_file(DISK_ROOT "/System/Fonts/Sans-Bold.ttf", Sans_Bold_ttf_start, Sans_Bold_ttf_end, true);
+        restore_file(DISK_ROOT "/System/Fonts/Mono.ttf", Mono_ttf_start, Mono_ttf_end, true);
+        restore_file(DISK_ROOT "/System/Fonts/OFL.txt", OFL_txt_start, OFL_txt_end, true);
 #endif
-        extern const char pic_start[] asm("_binary_Bevel_bmp_start");
-        extern const char pic_end[] asm("_binary_Bevel_bmp_end");
+        PACKED(Bevel_bmp);
         if (s_new_firmware) {
             sf = fopen(DISK_ROOT "/System/firmware.id", "wb");
             if (sf) { fwrite(stamp, 1, strlen(stamp), sf); fclose(sf); }
         }
         if (blank) {
-            restore_file(DISK_ROOT "/Pictures/Bevel.bmp", pic_start, pic_end - pic_start, false);
+            restore_file(DISK_ROOT "/Pictures/Bevel.bmp", Bevel_bmp_start, Bevel_bmp_end, false);
             boot_sub(BOOT_STAGE_DRIVE, 7, 7, "sample files");
 #if BOARD_HAS_AUDIO
-            extern const char wav_start[] asm("_binary_Chime_wav_start");
-            extern const char wav_end[] asm("_binary_Chime_wav_end");
-            restore_file(DISK_ROOT "/Music/Chime.wav", wav_start, wav_end - wav_start, false);
+            PACKED(Chime_wav);
+            restore_file(DISK_ROOT "/Music/Chime.wav", Chime_wav_start, Chime_wav_end, false);
 #endif
             FILE *m = fopen(DISK_ROOT "/System/samples-2", "wb");
             if (m) fclose(m);

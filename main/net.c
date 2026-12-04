@@ -427,6 +427,7 @@ static int request_once(const net_req_t *r, const char *url_in, net_resp_t *out)
     int status = -2;
     char *buf = NULL;
     int n = 0, cap = 0;
+    bool no_ctype = false;          // a form's POST that a redirect turned into a GET
     for (int hop = 0; hop < 7; hop++) {
         hc.location[0] = 0;
         hc.hlen = 0;
@@ -437,10 +438,12 @@ static int request_once(const net_req_t *r, const char *url_in, net_resp_t *out)
         esp_http_client_set_header(c, "Accept", "text/html,text/plain,*/*;q=0.5");
         esp_http_client_set_header(c, "Accept-Encoding", "identity");
         set_headers(c, r->headers);
+        if (no_ctype) esp_http_client_delete_header(c, "Content-Type");
         if (esp_http_client_open(c, body_len) != ESP_OK) { status = -2; break; }
         if (body_len && esp_http_client_write(c, body, body_len) != body_len) { status = -2; break; }
         int64_t clen = esp_http_client_fetch_headers(c);
         status = esp_http_client_get_status_code(c);
+        if (status <= 0) { status = -2; break; }       // no answer (the connection failed or timed out)
         if ((status == 301 || status == 302 || status == 303 || status == 307 || status == 308) && hc.location[0]) {
             char next[512];
             redirect_target(cur, hc.location, next, sizeof(next));
@@ -449,11 +452,15 @@ static int request_once(const net_req_t *r, const char *url_in, net_resp_t *out)
                 method = HTTP_METHOD_GET;
                 body = NULL;
                 body_len = 0;
-                esp_http_client_delete_header(c, "Content-Type");
+                no_ctype = true;
             }
-            esp_http_client_close(c);
-            esp_http_client_set_url(c, cur);
+            // a new client for the new address: the old one's connection is not reused, and an http
+            // address that moved to https needs the secure transport
+            esp_http_client_cleanup(c);
+            cfg.url = cur;
+            c = esp_http_client_init(&cfg);
             status = -2;
+            if (!c) { status = -5; break; }
             continue;
         }
         if (clen > max_bytes) { status = -3; break; }
@@ -481,8 +488,10 @@ static int request_once(const net_req_t *r, const char *url_in, net_resp_t *out)
         break;
     }
     strlcpy(out->url, cur, sizeof(out->url));
-    esp_http_client_close(c);
-    esp_http_client_cleanup(c);
+    if (c) {
+        esp_http_client_close(c);
+        esp_http_client_cleanup(c);
+    }
     if (status < 0) { release(r, buf); release(r, hc.hdrs); return status; }
     if (!buf) {
         buf = r->grow ? r->grow(NULL, 0, 1) : heap_caps_malloc(1, MALLOC_CAP_SPIRAM);
