@@ -11,6 +11,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/idf_additions.h"
+#include "freertos/freertos_debug.h"
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "sysstats.h"
@@ -103,19 +104,46 @@ static void sample(void *arg)
 #endif
 }
 
+// Every task's name, core, priority and CPU time. Not uxTaskGetSystemState: on two cores it holds
+// interrupts off while it measures every task's unused stack byte by byte, milliseconds with a big
+// stack in PSRAM (a program's script stack), long enough to upset the S3's VGA scan-out and the P4's
+// panel. The snapshot and vTaskGetInfo without the stack only keep the scheduler away from this core.
+typedef struct { TaskHandle_t t; char name[configMAX_TASK_NAME_LEN]; uint64_t rt; unsigned prio; int core; } task_row_t;
+#define TASK_ROWS_MAX 64
+
+static int task_rows(task_row_t *rows)
+{
+    TaskSnapshot_t *snap = malloc(TASK_ROWS_MAX * sizeof(TaskSnapshot_t));
+    if (!snap) return 0;
+    vTaskSuspendAll();
+    int n = (int)uxTaskGetSnapshotAll(snap, TASK_ROWS_MAX, NULL);
+    for (int i = 0; i < n; i++) {
+        TaskStatus_t st;
+        TaskHandle_t t = (TaskHandle_t)snap[i].pxTCB;
+        vTaskGetInfo(t, &st, pdFALSE, eRunning);    // pdFALSE: no stack measuring; eRunning: no state
+        rows[i].t = t;
+        strlcpy(rows[i].name, st.pcTaskName, sizeof(rows[i].name));
+        rows[i].rt = st.ulRunTimeCounter;
+        rows[i].prio = (unsigned)st.uxCurrentPriority;
+        rows[i].core = (int)xTaskGetCoreID(t);
+    }
+    xTaskResumeAll();
+    free(snap);
+    return n;
+}
+
 // CPU time of every task whose name starts with one of the prefixes (NULL-terminated), from a snapshot
 // of all tasks, so a task that ends meanwhile is simply missing; -1 if none exists.
 int64_t sysstats_runtime_of(const char *const *prefixes)
 {
-    int cap = (int)uxTaskGetNumberOfTasks() + 4;
-    TaskStatus_t *st = malloc(cap * sizeof(TaskStatus_t));
-    if (!st) return -1;
-    int n = (int)uxTaskGetSystemState(st, cap, NULL);
+    task_row_t *rows = malloc(TASK_ROWS_MAX * sizeof(task_row_t));
+    if (!rows) return -1;
+    int n = task_rows(rows);
     int64_t sum = -1;
     for (int i = 0; i < n; i++)
         for (const char *const *p = prefixes; *p; p++)
-            if (!strncmp(st[i].pcTaskName, *p, strlen(*p))) { sum = (sum < 0 ? 0 : sum) + (int64_t)st[i].ulRunTimeCounter; break; }
-    free(st);
+            if (!strncmp(rows[i].name, *p, strlen(*p))) { sum = (sum < 0 ? 0 : sum) + (int64_t)rows[i].rt; break; }
+    free(rows);
     return sum;
 }
 
@@ -123,26 +151,25 @@ int64_t sysstats_runtime_of(const char *const *prefixes)
 // core since the previous report (the first one gives the share since boot).
 void sysstats_task_report(void (*print)(const char *fmt, ...))
 {
-    static struct { TaskHandle_t t; uint64_t rt; } prev[64];
+    static struct { TaskHandle_t t; uint64_t rt; } prev[TASK_ROWS_MAX];
     static int nprev;
     static uint64_t prev_at;
-    int cap = (int)uxTaskGetNumberOfTasks() + 4;
-    TaskStatus_t *st = malloc(cap * sizeof(TaskStatus_t));
-    if (!st) return;
-    int n = (int)uxTaskGetSystemState(st, cap, NULL);
+    task_row_t *rows = malloc(TASK_ROWS_MAX * sizeof(task_row_t));
+    if (!rows) return;
+    int n = task_rows(rows);
     uint64_t now = sysstats_now_us(), span = now - prev_at;
     print("%-16s core prio %10s %6s\n", "task", "cpu ms", "%core");
     for (int i = 0; i < n; i++) {
-        uint64_t rt = st[i].ulRunTimeCounter, before = 0;
-        for (int k = 0; k < nprev; k++) if (prev[k].t == st[i].xHandle) before = prev[k].rt;
-        int core = (int)xTaskGetCoreID(st[i].xHandle);
-        print("%-16s %4s %4u %10u %5u%%\n", st[i].pcTaskName, core < 0 || core > 1 ? "any" : core ? "1" : "0",
-              (unsigned)st[i].uxCurrentPriority, (unsigned)(rt / 1000), (unsigned)(span ? (rt - before) * 100 / span : 0));
+        uint64_t rt = rows[i].rt, before = 0;
+        for (int k = 0; k < nprev; k++) if (prev[k].t == rows[i].t) before = prev[k].rt;
+        int core = rows[i].core;
+        print("%-16s %4s %4u %10u %5u%%\n", rows[i].name, core < 0 || core > 1 ? "any" : core ? "1" : "0",
+              rows[i].prio, (unsigned)(rt / 1000), (unsigned)(span ? (rt - before) * 100 / span : 0));
     }
-    nprev = n < 64 ? n : 64;
-    for (int i = 0; i < nprev; i++) { prev[i].t = st[i].xHandle; prev[i].rt = st[i].ulRunTimeCounter; }
+    nprev = n;
+    for (int i = 0; i < nprev; i++) { prev[i].t = rows[i].t; prev[i].rt = rows[i].rt; }
     prev_at = now;
-    free(st);
+    free(rows);
 }
 
 void sysstats_start(void)
