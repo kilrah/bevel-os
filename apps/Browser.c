@@ -72,6 +72,7 @@ static int engine;                      // the page engine (/System/Web.lib) dra
 static int engine_ok;                   // it could (File > Text only turns it off)
 #define TEXT_ONLY_FILE "/disk/System/Browser/text-only"     // there while Text only is chosen
 static web_doc_t *doc;
+static int ov_key = -1;                 // the true-colour layer's key (see eng_draw); -1: not known yet (a new canvas)
 static web_host_t s_web_host;           // what the engine's scripts get from the program
 static void eng_open(const char *s, int len, int is_plain, const char *ctype);
 static void eng_layout(void);
@@ -1329,6 +1330,9 @@ static void set_engine(int on)
     rcancel = 1;
     res_waiting = 0; relayout = 0; refresh_on = 0; doc_w = 0; scroll_x = 0;
     free(img_page); img_page = NULL;
+    // the true-colour layer too: while any layer is up, the display merges every picture of the whole
+    // screen with the layers, more than twice the work. A new canvas of the same size lets it go.
+    if (!on && os->canvas_resize(W, H) == 0) ov_key = -1;
     engine = on;
     dirty = 1;
 }
@@ -1519,7 +1523,6 @@ static int js_on_stack(void (*fn)(void *), void *arg) { return os->big_stack_cal
 // The page goes on the true-colour layer, which shows through the canvas wherever the canvas holds the
 // layer's key: a byte the RGB222 palette cannot make, which the whole canvas is set to when the layer is
 // made. The frame is drawn on the canvas as in the text view, with the page's area left at the key.
-static int ov_key = -1;         // the key; -1: not known yet (a new canvas)
 
 // a part of the view (view coordinates, clipped to it) painted and shown
 static void eng_paint_part(uint16_t *fb, int w16, int x0, int y0, int x1, int y1)
@@ -2215,6 +2218,7 @@ int app_main(const bevel_api_t *api, const char *arg)
         if (done_gen) load_done();
 #if WEB_ENGINE
         if (engine) { eng_pump(); js_next = eng_scripts(); }
+        else js_next = -1;      // Text only: the scripts' timers went with the page
 #endif
         if (loading && os->ticks_ms() - last_tick > 300) {
             last_tick = os->ticks_ms();
