@@ -274,14 +274,18 @@ static void gui_title(void *arg)
     if (r->a->win) wm_set_title(r->a->win, r->title);
 }
 
-static void gui_invalidate(void *arg)
+// flush and flush_rect: the canvas goes to the screen now, and the program waits for it. The
+// compositor reads the canvas while it paints; a program going on drawing meanwhile (its next
+// picture: a fill, then what goes over it) would have the half-drawn picture shown for a moment.
+static void gui_flush(void *arg)
 {
     app_t *a = arg;
     if (a->used && a->win && a->canvas_w) ui_invalidate(a->canvas_w);
+    comp_flush();
 }
 
 typedef struct { app_t *a; int x, y, w, h; } rect_req_t;
-static void gui_invalidate_rect(void *arg)
+static void gui_flush_rect(void *arg)
 {
     rect_req_t *r = arg;
     app_t *a = r->a;
@@ -291,7 +295,7 @@ static void gui_invalidate_rect(void *arg)
         rect_t d = {c.x + r->x, c.y + r->y, r->w, r->h};
         if (rect_intersect(&d, &d, &c)) comp_invalidate_rect(&d);
     }
-    free(r);
+    comp_flush();
 }
 
 typedef struct { app_t *a; const char *title, *text; int buttons, res; } mb_req_t;
@@ -367,17 +371,16 @@ static void api_bevel(int x, int y, int w, int h, int raised)
 }
 static void api_flush(void)
 {
-    app_t *a = cur_app();
-    if (a) ev_call(gui_invalidate, a);
+    ENTER;
+    ev_call_sync(gui_flush, a);
+    LEAVE;
 }
 static void api_flush_rect(int x, int y, int w, int h)
 {
-    app_t *a = cur_app();
-    if (!a) return;
-    rect_req_t *r = malloc(sizeof(*r));
-    if (!r) return;
-    *r = (rect_req_t){a, x, y, w, h};
-    ev_call(gui_invalidate_rect, r);
+    ENTER;
+    rect_req_t r = {a, x, y, w, h};
+    ev_call_sync(gui_flush_rect, &r);
+    LEAVE;
 }
 
 static bool app_path(const char *in, char *out, int n)
