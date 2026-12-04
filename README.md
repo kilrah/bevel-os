@@ -217,7 +217,9 @@ C and a little assembly). The full description is in [docs/OS-REPORT.md](docs/OS
   (the desktop icon starts `/disk/Apps/Browser.elf`); it fetches through the program interface's
   `fetch` (HTTP and HTTPS, any method, redirects followed), pages up to 2 MB. Its window uses the
   interface's resizable frame, menu bar, input box and clipboard (program interface version 6).
-  On the P4 the page is drawn by the page engine in `apps/web/` (built into `Browser.elf`): an HTML
+  On the P4 the page is drawn by the page engine in `apps/web/`, a library (`/disk/System/Web.lib`)
+  that the Browser and WLED load with the interface's `lib_open` (version 8), so the firmware carries
+  it once (see `apps/web/web_lib.h`; `apps/web/web_view.h` is a ready-made page view for programs): an HTML
   parser, the CSS cascade (selectors, custom properties, `calc()`, media queries), block, inline,
   float, flex, table and positioned layout, TrueType text (Noto fonts in `/disk/System/Fonts`), PNG,
   JPEG, GIF and BMP pictures, and forms sent with GET or POST, painted in true colour on the
@@ -358,9 +360,12 @@ On the P4 board, `/disk/Apps/WLED.elf` is [WLED](https://github.com/wled/WLED) b
 program (`tools/build_wled.sh`, from a WLED checkout next to this repository, branch `bevel-os`, after
 `npm run build` there; the port's glue is `apps/wled/`). Run it from Files or the Terminal (`run WLED.elf`).
 
-- **Window**: WLED's control page drawn natively: power, brightness, a colour wheel for the three
-  colours, the effect and palette lists with each effect's own sliders, the presets, the LEDs as they
-  are now, and the first output's pin, length and chip type.
+- **Window**: WLED's own web page, drawn by the page engine library (`/disk/System/Web.lib`); its
+  requests go straight to WLED's handlers in the program, so it works without a network too. View >
+  Control panel (F3) shows instead a control page drawn natively, also what the window shows when the
+  library is missing: power, brightness, a colour wheel for the three colours, the effect and palette
+  lists with each effect's own sliders, the presets, the LEDs as they are now, and the first output's
+  pin, length and chip type. View > Web page (F2), Home, Back and Reload go with the page.
 - **Web page**: WLED's own page, served through the OS on `http://<board address>:8080/` (port 80
   is the system's). Everything is there, settings included, except WiFi & Network: the OS connects
   the board, so WLED has no network settings of its own.

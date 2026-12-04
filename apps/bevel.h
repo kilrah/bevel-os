@@ -12,7 +12,9 @@
 extern "C" {
 #endif
 
-#define BEVEL_API_VERSION 7     // 7: big_stack_call; programs may also use the C library's maths and time (sin, pow, gmtime...)
+#define BEVEL_API_VERSION 8     // 7: big_stack_call; programs may also use the C library's maths and time (sin, pow, gmtime...)
+                                // 8: lib_open (libraries, such as the page engine /System/Web.lib)
+#define BV_LIB_MAGIC 0x42564C42 // "BVLB": what a library's entry is called with (see lib_open)
 #define BV_RGB(r, g, b) ((uint8_t)((((b) & 3) << 4) | (((g) & 3) << 2) | ((r) & 3)))  // each 0..3
 
 // BV_MOUSE_DOWN: repeat is the click count (2 = double click). BV_WHEEL (version 3): BV_WHEEL_STEPS(ev)
@@ -30,7 +32,7 @@ enum { BV_K_A = 0x04, BV_K_D = 0x07, BV_K_N = 0x11, BV_K_P = 0x13, BV_K_R = 0x15
        BV_K_ENTER = 0x28, BV_K_ESC = 0x29, BV_K_BACKSPACE = 0x2A, BV_K_TAB = 0x2B, BV_K_SPACE = 0x2C,
        BV_K_MINUS = 0x2D, BV_K_EQUAL = 0x2E, BV_K_HOME = 0x4A, BV_K_PGUP = 0x4B, BV_K_DELETE = 0x4C, BV_K_END = 0x4D,
        BV_K_PGDN = 0x4E, BV_K_RIGHT = 0x4F, BV_K_LEFT = 0x50, BV_K_DOWN = 0x51, BV_K_UP = 0x52,
-       BV_K_KP_MINUS = 0x56, BV_K_KP_PLUS = 0x57, BV_K_F5 = 0x3E, BV_K_F6 = 0x3F, BV_K_KP_ENTER = 0x58 };
+       BV_K_KP_MINUS = 0x56, BV_K_KP_PLUS = 0x57, BV_K_F5 = 0x3E, BV_K_F6 = 0x3F, BV_K_F2 = 0x3B, BV_K_F3 = 0x3C, BV_K_KP_ENTER = 0x58 };
 enum { BV_SND_U8_MONO = 0, BV_SND_S16_MONO = 1, BV_SND_S16_STEREO = 2 };
 #define BV_RGB565(r, g, b) ((uint16_t)((((r) & 0xF8) << 8) | (((g) & 0xFC) << 3) | ((b) >> 3)))   // each 0..255
 enum { BV_MB_OK = 1, BV_MB_YESNO = 3, BV_ID_OK = 1, BV_ID_YES = 3, BV_ID_NO = 4 };
@@ -254,6 +256,12 @@ typedef struct bevel_api {
     // not use files (the drive is flash, written with the caches off, which a PSRAM stack cannot
     // survive): read and write them before or after. A call from fn itself runs at once. 0, or -1 (no memory).
     int  (*big_stack_call)(void (*fn)(void *arg), void *arg, int stack_bytes);
+    // Version 8. Load a library into the program: an ELF built like a program, whose entry the OS calls
+    // as entry(BV_LIB_MAGIC, argv) with argv[0] this table and argv[1] where the library puts what it
+    // offers (a table of its functions), which lands in *out. Programs share a library's file, not its
+    // memory: each loads its own copy, which stays until it ends. Opening one again gives the same
+    // *out. The path is relative to the drive, as for files. 0, or -1 (missing, not a library, no memory).
+    int  (*lib_open)(const char *path, const void **out);
 } bevel_api_t;
 
 int app_main(const bevel_api_t *os, const char *arg);

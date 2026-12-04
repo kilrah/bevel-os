@@ -654,7 +654,27 @@ static void parse_rules(cur_t *c, sheet_t *sh, const char *media, int nested)
             while (c->p < c->end && *c->p != '{' && *c->p != ';') c->p++;
             const char *pe = c->p;
             if (c->p >= c->end) return;
-            if (*c->p == ';') { c->p++; continue; }      // @import, @charset, @namespace
+            if (*c->p == ';') {                         // @import, @charset, @namespace
+                c->p++;
+                if (name && !strcmp(name, "import") && !nested) {
+                    // url("x") or "x", perhaps with media (not looked at)
+                    while (ps < pe && ws_char(*ps)) ps++;
+                    if (pe - ps > 4 && web_strnieq(ps, "url(", 4)) ps += 4;
+                    while (ps < pe && ws_char(*ps)) ps++;
+                    char q = ps < pe && (*ps == '"' || *ps == '\'') ? *ps++ : 0;
+                    const char *ue = ps;
+                    while (ue < pe && (q ? *ue != q : *ue != ')' && !ws_char(*ue))) ue++;
+                    char raw[512], u[1024];
+                    int ul = ue - ps < (int)sizeof(raw) - 1 ? (int)(ue - ps) : (int)sizeof(raw) - 1;
+                    memcpy(raw, ps, ul);
+                    raw[ul] = 0;
+                    if (ul) {
+                        url_resolve(c->base ? c->base : d->base ? d->base : d->url, raw, u, sizeof(u));
+                        if (u[0]) css_import(d, sh, u);
+                    }
+                }
+                continue;
+            }
             c->p++;
             if (name && (!strcmp(name, "media") || !strcmp(name, "supports") || !strcmp(name, "layer") ||
                          !strcmp(name, "document") || !strcmp(name, "-moz-document") || !strcmp(name, "container"))) {
@@ -2570,8 +2590,12 @@ static int cascade_begin(web_doc_t *d, cascade_t *C)
         if (r->order < 0x40000000u) r->order += 0x40000000u;
         cascade_index(C, r);
     }
+    // the page's rules rank in document order (sheets come in as they are fetched, @import-ed ones later
+    // still, and a rule's place in its sheet can change, so they are numbered here)
+    uint32_t k = 0;
     for (int i = 0; i < d->nsheets; i++) {
         sheet_t *sh = &d->sheets[i];
+        for (int j = 0; j < sh->nrules; j++) sh->rules[j]->order = ++k;
         if (sh->media && !eval_media(d, sh->media)) continue;
         for (int j = 0; j < sh->nrules; j++) cascade_index(C, sh->rules[j]);
     }

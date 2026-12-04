@@ -56,6 +56,7 @@
 
 #define MAX_APPS 4
 #define MAX_APP_FILES 8
+#define MAX_APP_LIBS 2
 #define APP_MAGIC 0x42564C31  // "BVL1"
 
 typedef struct mem_hdr { struct mem_hdr *next, *prev; uint32_t size; uint32_t magic; } mem_hdr_t;
@@ -81,6 +82,7 @@ typedef struct {
     char *arg;                  // what it was started with, or NULL
     pend_t *pending;            // files handed over, oldest first
     esp_elf_t elf;
+    struct { esp_elf_t elf; const void *out; char path[64]; bool used; } libs[MAX_APP_LIBS];   // lib_open
     window_t *win;
     widget_t *canvas_w;
     uint8_t *canvas;
@@ -924,7 +926,7 @@ static const struct { const char *name; void *fn; } s_overrides[] = {
     {"sinh", sinh}, {"cosh", cosh}, {"tanh", tanh}, {"asinh", asinh}, {"acosh", acosh}, {"atanh", atanh},
     {"exp", exp}, {"expm1", expm1}, {"log", log}, {"log10", log10}, {"log1p", log1p}, {"log2", log2}, {"pow", pow},
     {"cbrt", cbrt}, {"hypot", hypot}, {"fabs", fabs}, {"floor", floor}, {"ceil", ceil}, {"trunc", trunc}, {"fmod", fmod},
-    {"lrint", lrint}, {"gettimeofday", gettimeofday}, {"gmtime", gmtime}, {"localtime", localtime},
+    {"lrint", lrint}, {"round", round}, {"gettimeofday", gettimeofday}, {"gmtime", gmtime}, {"localtime", localtime},
 #define X(n) {#n, n},
     LIBGCC_LIST(X)
 #undef X
@@ -940,6 +942,58 @@ static uintptr_t app_resolver(const char *name)
 }
 
 // --- API version 6: the window's frame, the clipboard, other programs, HTTP
+
+// --- API version 8: libraries
+// The library is loaded like a program (its imports from the same table) and its entry run on the
+// calling task, outside the OS call, so a fault in it is the program's, as anywhere in its code.
+static int api_lib_open(const char *path, const void **out)
+{
+    if (!out) return -1;
+    *out = NULL;
+    app_t *a = cur_app();
+    char p[300];
+    if (!a || !app_path(path, p, sizeof(p))) return -1;
+    int slot = -1;
+    for (int i = 0; i < MAX_APP_LIBS; i++) {
+        if (a->libs[i].used && !strcasecmp(a->libs[i].path, path)) { *out = a->libs[i].out; return *out ? 0 : -1; }
+        if (!a->libs[i].used && slot < 0) slot = i;
+    }
+    if (slot < 0 || strlen(path) >= sizeof(a->libs[0].path)) return -1;
+    volatile int *in_api_ = api_count(a);
+    (*in_api_)++;
+    int len = 0, ok = 0;
+    char *img = NULL;
+    FILE *f = fopen(p, "rb");
+    if (f) {
+        fseek(f, 0, SEEK_END); len = ftell(f); fseek(f, 0, SEEK_SET);
+        img = len > 52 ? heap_caps_aligned_alloc(4, len + 4, MALLOC_CAP_SPIRAM) : NULL;
+        if (img && fread(img, 1, len, f) != (size_t)len) { free(img); img = NULL; }
+        fclose(f);
+    }
+    esp_elf_t *e = &a->libs[slot].elf;
+    if (img && !memcmp(img, "\x7f" "ELF", 4)) {
+        esp_elf_init(e);
+        ok = esp_elf_relocate(e, (const uint8_t *)img, len) == 0;
+        if (!ok) esp_elf_deinit(e);
+    }
+    free(img);
+    if (ok) {
+        portENTER_CRITICAL(&s_mux);
+        a->libs[slot].used = true;
+        a->libs[slot].out = NULL;
+        strlcpy(a->libs[slot].path, path, sizeof(a->libs[slot].path));
+        a->image_bytes += len;
+        portEXIT_CRITICAL(&s_mux);
+    }
+    (*in_api_)--;
+    if (!ok) { serial_printf("[app] %s: library %s could not be loaded\n", a->name, path); return -1; }
+    const void *got = NULL;
+    char *argv[2] = {(char *)&s_api, (char *)&got};
+    if (esp_elf_request(e, 0, BV_LIB_MAGIC, argv) != 0) got = NULL;
+    a->libs[slot].out = got;
+    *out = got;
+    return got ? 0 : -1;
+}
 
 static int api_win_style(int flags, int min_w, int min_h)
 {
@@ -1195,6 +1249,7 @@ static const bevel_api_t s_api = {
     api_win_style, api_canvas_resize, api_win_menu, api_menu_state, api_input_box, api_clip_set, api_clip_get,
     api_run, api_busy, api_fetch, net_error_text,
     api_big_stack_call,
+    api_lib_open,
 };
 
 // ---------------------------------------------------------------- lifecycle
@@ -1238,6 +1293,12 @@ static void app_release(app_t *a)
     // run on this task, where a fault stops the whole system
     a->elf.fini_count = 0;
     esp_elf_deinit(&a->elf);
+    for (int i = 0; i < MAX_APP_LIBS; i++) {
+        if (!a->libs[i].used) continue;
+        a->libs[i].elf.fini_count = 0;
+        esp_elf_deinit(&a->libs[i].elf);
+        a->libs[i].used = false;
+    }
     if (a->q) { vQueueDelete(a->q); a->q = NULL; }
     for (pend_t *p = a->pending; p;) { pend_t *n = p->next; free(p); p = n; }
     a->pending = NULL;

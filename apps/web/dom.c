@@ -1103,7 +1103,9 @@ void dom_styles(web_doc_t *d)
             sh->origin = 1;
             int tl;
             char *t = dom_text_raw(n, &tl);
+            d->css_sheet = ns - 1;
             if (t) { css_parse_sheet(d, sh, t, tl, NULL, media); free(t); }
+            d->css_sheet = -1;
         } else if (n->tag == T_link) {
             const char *rel = dom_attr(n, "rel"), *href = dom_attr(n, "href");
             if (!rel || !href || !*href) continue;
@@ -1147,6 +1149,7 @@ web_doc_t *web_load(const char *data, int len, const char *url, const char *ctyp
     d->root = dom_new(d, N_DOC);
     d->bg = 0xFFFFFF;
     d->scripting = web_scripts_on();
+    d->css_sheet = -1;
     if (!d->url || !d->root) { web_free(d); return NULL; }
     // the character set: the server's word, else a <meta> near the top, else a guess
     char *conv = NULL;
@@ -1291,6 +1294,43 @@ int web_next_request(web_doc_t *d, int *id, char *url, int size, int *kind)
     return 0;
 }
 
+// an @import-ed sheet's rules (resource id) put in front of sh's (d->sheets[ix], or one being made)
+static void import_rules(web_doc_t *d, sheet_t *sh, int ix, int id)
+{
+    res_t *r = &d->res[id];
+    if (!r->text || d->import_depth > 4) return;
+    sheet_t tmp = {0};
+    int was = d->css_sheet;
+    d->css_sheet = ix;
+    d->import_depth++;
+    css_parse_sheet(d, &tmp, r->text, r->len, r->url, NULL);
+    d->import_depth--;
+    d->css_sheet = was;
+    if (!tmp.nrules) { free(tmp.rules); return; }
+    rule_t **all = malloc((tmp.nrules + sh->nrules) * sizeof(rule_t *));
+    if (!all) { free(tmp.rules); return; }
+    memcpy(all, tmp.rules, tmp.nrules * sizeof(rule_t *));
+    if (sh->nrules) memcpy(all + tmp.nrules, sh->rules, sh->nrules * sizeof(rule_t *));
+    free(sh->rules);
+    free(tmp.rules);
+    sh->rules = all;
+    sh->nrules = sh->cap = tmp.nrules + sh->nrules;
+    d->styled = 0;
+    d->laid = 0;
+}
+
+void css_import(web_doc_t *d, sheet_t *sh, const char *url)
+{
+    if (d->css_sheet < 0) return;
+    int id = web_res_add(d, url, WEB_RES_CSS);
+    if (id < 0) return;
+    res_t *r = &d->res[id];
+    if (!r->import && r->sheet >= 0) return;        // a <link>ed sheet of its own
+    r->import = 1;
+    r->sheet = d->css_sheet;
+    if (r->state == RS_DONE) import_rules(d, sh, d->css_sheet, id);
+}
+
 void web_resource_text(web_doc_t *d, int id, const char *text, int len)
 {
     if (!d || id < 0 || id >= d->nres) return;
@@ -1302,8 +1342,17 @@ void web_resource_text(web_doc_t *d, int id, const char *text, int len)
         js_resource_done(d, id);
         return;
     }
+    if (text && r->import) {
+        // kept: an inline sheet is parsed again by dom_styles, and its @import with it
+        free(r->text);
+        if ((r->text = malloc(len + 1)) != NULL) { memcpy(r->text, text, len); r->text[len] = 0; r->len = len; }
+        if (r->sheet >= 0 && r->sheet < d->nsheets) import_rules(d, &d->sheets[r->sheet], r->sheet, id);
+        return;
+    }
     if (text && r->sheet >= 0 && r->sheet < d->nsheets) {
+        d->css_sheet = r->sheet;
         css_parse_sheet(d, &d->sheets[r->sheet], text, len, r->url, d->sheets[r->sheet].media);
+        d->css_sheet = -1;
         d->styled = 0;
         d->laid = 0;
     }

@@ -2,6 +2,8 @@
 // AsyncWebServerRequest, run through WLED's handlers here on the main thread, and answered.
 #include "Arduino.h"
 #include "ESPAsyncWebServer.h"
+#include "src/dependencies/network/Network.h"
+#include "web_view.h"
 
 #define WLED_HTTP_PORT 8080      // port 80 is the system's (remote screen and files)
 
@@ -262,6 +264,10 @@ AsyncFileResponse::AsyncFileResponse(FS &fs, const String &path, const String &t
 
 // ---------------------------------------------------------------- handlers and the server
 
+// the server with the handlers (set as they are added: the window's own requests are answered before
+// the network is up)
+static AsyncWebServer *s_server;
+
 bool AsyncCallbackWebHandler::canHandle(AsyncWebServerRequest *request)
 {
     if (!_onRequest) return false;
@@ -280,6 +286,7 @@ bool AsyncCallbackWebHandler::canHandle(AsyncWebServerRequest *request)
 AsyncCallbackWebHandler &AsyncWebServer::on(const char *uri, WebRequestMethodComposite method, ArRequestHandlerFunction fn,
                                             ArUploadHandlerFunction up, ArBodyHandlerFunction body)
 {
+    s_server = this;
     AsyncCallbackWebHandler *h = new AsyncCallbackWebHandler(uri, method, fn, up, body);
     _handlers.push_back(h);
     return *h;
@@ -291,7 +298,6 @@ bool AsyncWebServer::removeHandler(AsyncWebHandler *h)
     return false;
 }
 
-static AsyncWebServer *s_server;
 static bool s_started;
 
 void AsyncWebServer::begin()
@@ -322,6 +328,50 @@ void AsyncWebServer::_handle(AsyncWebServerRequest *r, const uint8_t *body, size
 }
 
 int bevel_http_port() { return s_started ? WLED_HTTP_PORT : 0; }
+
+// A request from the program's own window (its web view, ui.cpp), answered by the same handlers
+// without the network. It comes from this device's own address, so WLED treats it as local (the
+// settings pages ask for that).
+bool bevel_http_local(const char *path, const char *method, const char *ctype, const char *body, int len, web_answer_t *a)
+{
+    if (!s_server) return false;
+    static bv_http_req_t req;
+    memset(&req, 0, sizeof(req));
+    static const struct { const char *name; int bit; } methods[] = {{"POST", BV_HTTP_POST}, {"DELETE", BV_HTTP_DELETE},
+        {"PUT", BV_HTTP_PUT}, {"PATCH", BV_HTTP_PATCH}, {"HEAD", BV_HTTP_HEAD}, {"OPTIONS", BV_HTTP_OPTIONS}};
+    req.method = BV_HTTP_GET;
+    for (auto &m : methods) if (method && !strcasecmp(method, m.name)) req.method = m.bit;
+    strlcpy(req.uri, path && *path ? path : "/", sizeof(req.uri));
+    strlcpy(req.type, ctype ? ctype : "", sizeof(req.type));
+    strlcpy(req.host, "localhost", sizeof(req.host));
+    req.body = (const uint8_t *)body;
+    req.body_len = body ? len : 0;
+    req.client_ip = (uint32_t)Network.localIP();
+    AsyncWebServerRequest *r = new AsyncWebServerRequest(&req);
+    s_server->_handle(r, req.body, req.body_len);
+    AsyncWebServerResponse *resp = r->_response;
+    memset(a, 0, sizeof(*a));
+    if (!resp) {
+        a->status = 500;
+    } else {
+        const uint8_t *data;
+        size_t n;
+        resp->_body(data, n);
+        a->status = resp->_code;
+        strlcpy(a->type, resp->_contentType.length() ? resp->_contentType.c_str() : "text/plain", sizeof(a->type));
+        // "name: value\n" each, as the engine takes them
+        String hdr;
+        for (auto &h : DefaultHeaders::Instance()._h) hdr += h.toString();
+        for (auto &h : resp->_headers) hdr += h.toString();
+        hdr.replace("\r", "");
+        a->headers = (char *)malloc(hdr.length() + 1);
+        if (a->headers) memcpy(a->headers, hdr.c_str(), hdr.length() + 1);
+        a->body = (char *)malloc(n + 1);
+        if (a->body) { memcpy(a->body, data, n); a->body[n] = 0; a->len = (int)n; }
+    }
+    delete r;
+    return true;
+}
 
 // Answer what the OS has queued: called from the main loop
 void bevel_http_poll()

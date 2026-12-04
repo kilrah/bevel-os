@@ -31,9 +31,9 @@ set(EMBEDDED "../disk/Documents/Welcome.txt" "../disk/Pictures/Bevel.bmp"
 if(NOT IDF_TARGET STREQUAL "esp32s3")
     # and the music player (apps/Player.c): the S3 has no sound output for it
     list(APPEND EMBEDDED "../disk/Music/Chime.wav" "${APP_DIR}/Player.elf" "${APP_DIR}/WLED.elf")
-    # and the fonts of the browser's page engine (apps/web), which only the P4's browser has, with
-    # their licence (Noto, SIL OFL 1.1)
-    list(APPEND EMBEDDED "../disk/System/Fonts/Sans.ttf" "../disk/System/Fonts/Sans-Bold.ttf" "../disk/System/Fonts/Mono.ttf"
+    # and the page engine (apps/web), a library the Browser and WLED load, with its fonts and their
+    # licence (Noto, SIL OFL 1.1)
+    list(APPEND EMBEDDED "${APP_DIR}/Web.lib" "../disk/System/Fonts/Sans.ttf" "../disk/System/Fonts/Sans-Bold.ttf" "../disk/System/Fonts/Mono.ttf"
                          "../disk/System/Fonts/OFL.txt")
 endif()
 

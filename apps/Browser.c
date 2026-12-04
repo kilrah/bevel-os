@@ -1,8 +1,8 @@
 // Browser: a small early-90s style web browser, as a program. HTTP and HTTPS.
 //
-// On the P4 the page engine (apps/web, built in with WEB_ENGINE) draws the page in true colour: style
-// sheets, fonts, pictures and forms, and runs the page's scripts (QuickJS). On the S3, or when the
-// engine's fonts are missing from the drive, the page is shown as text: headings, lists, links,
+// On the P4 the page engine (apps/web, the library /System/Web.lib, used with WEB_ENGINE) draws the page
+// in true colour: style sheets, fonts, pictures and forms, and runs the page's scripts (QuickJS). On the
+// S3, or when the library or the engine's fonts are missing from the drive, the page is shown as text: headings, lists, links,
 // preformatted text, rules and simple search forms.
 //
 // The window's frame is drawn on the ordinary canvas: a toolbar (Back, Forward, Reload/Stop, Home and
@@ -66,8 +66,8 @@ static void set_status(const char *s);
 static void show_link(void);
 
 #if WEB_ENGINE
-#include "web.h"
-static int engine;                      // the page engine draws the page (its fonts are on the drive)
+#include "web_lib.h"
+static int engine;                      // the page engine (/System/Web.lib) draws the page, with its fonts
 static web_doc_t *doc;
 static web_host_t s_web_host;           // what the engine's scripts get from the program
 static void eng_open(const char *s, int len, int is_plain, const char *ctype);
@@ -2109,26 +2109,20 @@ static void resized(int w, int h)
 int app_main(const bevel_api_t *api, const char *arg)
 {
     os = api;
-#if WEB_ENGINE
-    if (os->version < 7) {      // the page's scripts: big_stack_call, and the C library's maths
-        os->msgbox("Browser", "This program needs a newer Bevel OS (program interface version 7).", BV_MB_OK);
-        return 1;
-    }
-#else
     if (os->version < 6) {
         os->msgbox("Browser", "This program needs a newer Bevel OS (program interface version 6).", BV_MB_OK);
         return 1;
     }
-#endif
     W = 600; H = 400;
     os->win_style(BV_WIN_RESIZABLE, 360, 160);
     os->win_menu(s_menu);
     if (os->win_open("Browser", W, H)) return 1;
     os->single_instance();
 #if WEB_ENGINE
-    // the page engine needs its fonts; without them the page is shown as text
-    engine = web_init("/disk/System/Fonts") == 0;
-    if (!engine) os->log("[browser] no fonts in /disk/System/Fonts: text view\n");
+    // the page engine is a library (program interface 8), and needs its fonts; without them the page
+    // is shown as text
+    engine = web_lib_open(os) == 0 && web_init("/disk/System/Fonts") == 0;
+    if (!engine) os->log("[browser] no page engine (/System/Web.lib) or no fonts in /disk/System/Fonts: text view\n");
     // the page's scripts (localStorage keeps its files in /disk/System/Browser)
     s_web_host.scripts = engine;
     s_web_host.now_ms = os->ticks_ms;

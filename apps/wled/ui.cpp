@@ -1,17 +1,21 @@
 // WLED as a Bevel OS program: the main loop, and the window.
 //
-// The window is WLED's control page drawn natively (in the true-colour layer, with the system's UI
-// font): power and brightness, a colour wheel for the selected segments' three colours, the effect
-// and palette lists with the effect's own sliders, the presets, the LEDs as they are now, and the
-// first output's pin, length and chip type. Everything else (segments, the settings pages, the
-// file editor) is in WLED's own web page, which this program serves on port 8080.
+// The window shows WLED's own web page, the one it serves on port 8080, drawn by the page engine
+// library (/System/Web.lib, apps/web/web_view.h); its requests go straight to WLED's handlers
+// (bevel_http_local), not through the network. View > Control panel shows instead a control page
+// drawn natively (in the true-colour layer, with the system's UI font), which is also what the window
+// shows on a system without the engine: power and brightness, a colour wheel for the selected
+// segments' three colours, the effect and palette lists with the effect's own sliders, the presets,
+// the LEDs as they are now, and the first output's pin, length and chip type.
 #include "wled.h"
 #include "../app_font.h"
+#include "web_lib.h"
 
 extern bool bevelRestartRequested;
 void bevel_http_poll();
 void bevel_udp_poll();
 int bevel_http_port();
+bool bevel_http_local(const char *path, const char *method, const char *ctype, const char *body, int len, web_answer_t *a);
 
 static const int W = 800, H = 500;
 static uint16_t *fb;
@@ -647,6 +651,60 @@ static uint32_t state_sig()
     return h;
 }
 
+// ---------------------------------------------------------------- the web page
+
+#define HOME_URL "http://localhost/"     // what the view's requests to WLED itself start with
+static web_view_t *view;
+static bool web_mode;                    // the web page is shown (else the control panel)
+enum { CMD_WEB = 1, CMD_PANEL, CMD_HOME, CMD_BACK, CMD_RELOAD };
+static const char s_menu[] = "&View\n|1|&Web page\tF2\n|2|&Control panel\tF3\n|-\n|3|&Home\tAlt+Home\n|4|&Back\tAlt+Left\n"
+                             "|5|&Reload\tF5\n";
+
+static int local_fetch(void *ctx, const char *url, const char *method, const char *headers, const char *body, int len,
+                       web_answer_t *a)
+{
+    const size_t n = strlen(HOME_URL) - 1;  // up to the path's '/'
+    if (strncmp(url, HOME_URL, n) || (url[n] && url[n] != '/' && url[n] != '?')) return 0;
+    // the body's type, from the request's headers
+    char ctype[96] = "";
+    for (const char *l = headers; l && *l;) {
+        if (!strncasecmp(l, "content-type:", 13)) {
+            const char *v = l + 13;
+            while (*v == ' ') v++;
+            size_t k = 0;
+            while (v[k] && v[k] != '\r' && v[k] != '\n') k++;
+            snprintf(ctype, sizeof(ctype), "%.*s", (int)k, v);
+            break;
+        }
+        l = strchr(l, '\n');
+        if (l) l++;
+    }
+    // a form sent by the view itself has its type in the headers too. Never the network's localhost,
+    // which is the system's own web server.
+    if (!bevel_http_local(url[n] ? url + n : "/", method, ctype, body, len, a)) { memset(a, 0, sizeof(*a)); a->status = 503; }
+    return 1;
+}
+
+static void show_mode(bool web)
+{
+    web_mode = web && view;
+    bv->menu_state(CMD_WEB, (web_mode ? BV_MI_CHECKED : 0) | (view ? 0 : BV_MI_DISABLED));
+    bv->menu_state(CMD_PANEL, web_mode ? 0 : BV_MI_CHECKED);
+    for (int c = CMD_HOME; c <= CMD_RELOAD; c++) bv->menu_state(c, web_mode ? 0 : BV_MI_DISABLED);
+    if (web_mode) web_view_repaint(view);
+}
+
+static void command(int c, bool &dirty)
+{
+    switch (c) {
+    case CMD_WEB: show_mode(true); break;
+    case CMD_PANEL: show_mode(false); dirty = true; break;
+    case CMD_HOME: if (web_mode) web_view_open(view, HOME_URL, nullptr, 0); break;
+    case CMD_BACK: if (web_mode) web_view_back(view); break;
+    case CMD_RELOAD: if (web_mode) { char u[512]; strlcpy(u, web_view_url(view), sizeof(u)); web_view_open(view, u, nullptr, 0); } break;
+    }
+}
+
 // ---------------------------------------------------------------- the program
 
 int app_main(const bevel_api_t *os, const char *arg)
@@ -656,6 +714,7 @@ int app_main(const bevel_api_t *os, const char *arg)
         os->msgbox("WLED", "This program needs a newer Bevel OS (program interface version 5).", BV_MB_OK);
         return 1;
     }
+    if (os->version >= 6) os->win_menu(s_menu);
     if (os->win_open("WLED", W, H)) return 1;
     int cw, ch;
     fb = os->canvas16(&cw, &ch);
@@ -670,14 +729,36 @@ int app_main(const bevel_api_t *os, const char *arg)
     load_presets();
     out_from_bus();
     reveal_current();
+    // the web page, if the system has the page engine (program interface 8)
+    if (web_lib_open(os) == 0) {
+        web_view_host_t h = {};
+        h.fetch = local_fetch;
+        h.storage_dir = "/disk/System/WLED";
+        h.scripts = 1;
+        view = web_view_new(&h);
+    }
+    if (view) {
+        web_view_place(view, 0, 0, W, H);
+        web_view_open(view, HOME_URL, nullptr, 0);
+    } else os->log("WLED: no page engine (/System/Web.lib): the control panel only");
+    if (os->version >= 6) show_mode(view != nullptr);
 
-    uint32_t last_sig = 0, last_check = 0, last_leds = 0, last_fps = 0;
+    uint32_t last_sig = 0, last_check = 0, last_leds = 0, last_fps = 0, web_at = 0;
     unsigned busses = BusManager::getNumBusses();
     bool dirty = true, quit = false;
     while (!quit) {
         bv_event_t ev;
+        bool web_due = false;
         if (os->event(&ev, 2)) {
             do {
+                if (ev.type == BV_COMMAND) { command(ev.x, dirty); web_due = true; continue; }
+                if (ev.type == BV_KEY_DOWN && view) {
+                    int alt = ev.mods & BV_MOD_ALT;
+                    int c = ev.key == BV_K_F2 ? CMD_WEB : ev.key == BV_K_F3 ? CMD_PANEL : ev.key == BV_K_F5 ? CMD_RELOAD
+                          : alt && ev.key == BV_K_HOME ? CMD_HOME : alt && ev.key == BV_K_LEFT ? CMD_BACK : 0;
+                    if (c) { command(c, dirty); web_due = true; continue; }
+                }
+                if (web_mode && ev.type != BV_CLOSE) { web_view_event(view, &ev); web_due = true; continue; }
                 switch (ev.type) {
                 case BV_CLOSE: quit = true; break;
                 case BV_MOUSE_DOWN: if (ev.button & 1) { mouse_down(ev.x, ev.y, ev.mods & BV_MOD_SHIFT); dirty = true; } break;
@@ -696,6 +777,15 @@ int app_main(const bevel_api_t *os, const char *arg)
         if (bevelRestartRequested) { os->relaunch(); quit = true; }
 
         uint32_t now = os->ticks_ms();
+        if (web_mode) {
+            // the page's turn: after events, and when its scripts want one
+            if (web_due || (int32_t)(now - web_at) >= 0) {
+                int next = web_view_update(view);
+                web_at = os->ticks_ms() + (next < 0 ? 1000 : next);
+            }
+            dirty = true;       // the control panel is drawn afresh when it is shown again
+            continue;
+        }
         if (now - last_check >= 100) {          // changes from elsewhere: the web page, presets, a sync packet
             last_check = now;
             load_presets();
@@ -712,6 +802,7 @@ int app_main(const bevel_api_t *os, const char *arg)
             os->flush16_rect(R_LEDS.x, R_LEDS.y, R_LEDS.w, R_LEDS.h);
         }
     }
+    if (view) web_view_free(view);
     // leave the LEDs dark, and give the pins back
     strip.setBrightness(0, true);
     strip.show();

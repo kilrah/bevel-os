@@ -222,6 +222,9 @@ typedef struct sheet {
 } sheet_t;
 
 void css_parse_sheet(web_doc_t *d, sheet_t *sh, const char *css, int len, const char *base_url, const char *media);
+// @import url in the sheet sh being parsed (doc->css_sheet is its index): its rules are put in front of sh's,
+// now if the file is in, else when it comes (dom.c)
+void css_import(web_doc_t *d, sheet_t *sh, const char *url);
 void css_cascade(web_doc_t *d);                 // computes every element's style
 int  css_parse_color(const char *s, uint32_t *out);
 extern const char web_ua_css[];
@@ -253,8 +256,9 @@ typedef struct {
     uint8_t state;          // IMG_*
     uint8_t kind;           // WEB_RES_*
     int16_t sheet;          // for a style sheet: its index in doc->sheets
+    uint8_t import;         // a style sheet @import-ed by doc->sheets[sheet]: its rules go in front of that one's
     web_image_t *img;
-    char *text; int len;    // a script's text (WEB_RES_SCRIPT)
+    char *text; int len;    // a script's text (WEB_RES_SCRIPT), an @import-ed style sheet's (kept for dom_styles)
     // a script's request (WEB_RES_FETCH): method, headers, body
     char *method, *headers, *body; int body_len;
 } res_t;
@@ -290,6 +294,8 @@ struct web_doc {
     int quirks;             // no <!DOCTYPE html>: old pages' rules
     // style
     sheet_t ua, *sheets; int nsheets;
+    int css_sheet;          // the index in sheets of the one being parsed (for its @import), or -1
+    int import_depth;
     sheet_t inline_sheet;
     uint32_t rule_order;
     int styled;             // css_cascade done for the current sheets and width

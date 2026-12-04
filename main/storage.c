@@ -137,7 +137,10 @@ bool storage_init(void)
         BUNDLED(Browser, "Browser.elf");    // the web browser (apps/Browser.c)
 #if CONFIG_IDF_TARGET_ESP32P4
         BUNDLED(WLED, "WLED.elf");          // LED strips on the expansion header (apps/wled)
-        // the browser's page engine draws with these (apps/web/font.c); kept current like the programs
+        // the page engine, which the Browser and WLED load (apps/web/web_lib.h), and the fonts it draws
+        // with (apps/web/font.c); kept current like the programs
+        PACKED(Web_lib);
+        restore_file(DISK_ROOT "/System/Web.lib", Web_lib_start, Web_lib_end, true);
         mkdir(DISK_ROOT "/System/Fonts", 0777);
         PACKED(Sans_ttf);
         PACKED(Sans_Bold_ttf);
