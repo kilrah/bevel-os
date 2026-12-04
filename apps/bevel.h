@@ -12,7 +12,7 @@
 extern "C" {
 #endif
 
-#define BEVEL_API_VERSION 6
+#define BEVEL_API_VERSION 7     // 7: big_stack_call; programs may also use the C library's maths and time (sin, pow, gmtime...)
 #define BV_RGB(r, g, b) ((uint8_t)((((b) & 3) << 4) | (((g) & 3) << 2) | ((r) & 3)))  // each 0..3
 
 // BV_MOUSE_DOWN: repeat is the click count (2 = double click). BV_WHEEL (version 3): BV_WHEEL_STEPS(ev)
@@ -249,6 +249,11 @@ typedef struct bevel_api {
     // the window answering. Returns res->status.
     int  (*fetch)(const bv_fetch_t *req, bv_fetch_result_t *res);
     const char *(*net_error)(int code);     // a sentence for a BV_NET_* code
+    // Version 7. Run fn(arg) on a big stack (stack_bytes, up to 1 MB, in PSRAM) and wait for it to return:
+    // for code that recurses deeply, a script engine say. The stack is kept for the next call. fn must
+    // not use files (the drive is flash, written with the caches off, which a PSRAM stack cannot
+    // survive): read and write them before or after. A call from fn itself runs at once. 0, or -1 (no memory).
+    int  (*big_stack_call)(void (*fn)(void *arg), void *arg, int stack_bytes);
 } bevel_api_t;
 
 int app_main(const bevel_api_t *os, const char *arg);

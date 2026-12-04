@@ -533,7 +533,9 @@ static void paint_box(P_t *P, web_node_t *n, float bx, float by, int depth)
     web_doc_t *d = P->d;
     const style_t *s = n->st;
     if (!s || depth > 150 || s->display == D_NONE) return;
-    if (s->opacity < 0.05f) return;
+    if (s->opacity < 0.05f || (s->tr & TR_GONE)) return;
+    bx += tr_dx(n);
+    by += tr_dy(n);
     int visible = !s->visibility;
     if (visible && n != d->html && !(n == d->body && d->html->st && !(d->html->st->bg_color >> 24))) {
         // the root's background (or the body's, carried up to it) is the page's, painted by web_paint
@@ -655,7 +657,9 @@ void web_paint(web_doc_t *d, uint16_t *fb, int stride, int x, int y, int w, int 
 static web_node_t *hit_box(web_doc_t *d, web_node_t *n, float bx, float by, float x, float y, int depth)
 {
     const style_t *s = n->st;
-    if (!s || depth > 150 || s->display == D_NONE || s->opacity < 0.05f) return NULL;
+    if (!s || depth > 150 || s->display == D_NONE || s->opacity < 0.05f || (s->tr & TR_GONE)) return NULL;
+    bx += tr_dx(n);
+    by += tr_dy(n);
     int inside = x >= bx && x < bx + n->w && y >= by && y < by + n->h;
     if (s->overflow != OV_VISIBLE && n != d->html && n != d->body && !inside) return NULL;
     // the top-most first: positioned boxes, then lines, then blocks

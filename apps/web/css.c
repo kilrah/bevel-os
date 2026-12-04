@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include "web_int.h"
 
+
 // ================================================================ properties
 
 #define PROPS(X) \
@@ -27,7 +28,7 @@
     X(flex_grow, 0) X(flex_shrink, 0) X(flex_basis, 0) X(justify_content, 0) X(align_items, 0) X(align_self, 0) \
     X(align_content, 0) X(order, 0) X(gap, 0) X(row_gap, 0) X(column_gap, 0) X(grid_gap, 0) X(content, 0) \
     X(border_collapse, 1) X(border_spacing, 1) X(word_wrap, 1) X(overflow_wrap, 1) X(word_break, 1) X(cursor, 1) \
-    X(text_wrap, 1) X(place_items, 0) X(place_content, 0) X(text_align_last, 1) X(mask_image, 0) X(mask, 0)
+    X(text_wrap, 1) X(place_items, 0) X(place_content, 0) X(text_align_last, 1) X(mask_image, 0) X(mask, 0) X(transform, 0)
 
 enum {
 #define X(n, inh) PR_##n,
@@ -490,6 +491,42 @@ static int match_sel(web_doc_t *d, const sel_t *s, const web_node_t *n)
         for (const web_node_t *p = n->parent; p && p->type == N_ELEM; p = p->parent) if (match_sel(d, l, p)) return 1;
         return 0;
     }
+}
+
+// ================================================================ selectors for scripts
+
+struct sel_list { const char *text; struct sel_list *next; int n; sel_t *s[16]; };
+
+sel_list_t *css_parse_selectors(web_doc_t *d, const char *text)
+{
+    // scripts ask for the same few selectors again and again: each is parsed once per document
+    for (sel_list_t *l = d->sel_cache; l; l = l->next) if (!strcmp(l->text, text)) return l->n ? l : NULL;
+    sel_list_t *l = ar_alloc(&d->ar, sizeof(sel_list_t));
+    if (!l || !(l->text = ar_strndup(&d->ar, text, strlen(text)))) return NULL;
+    cur_t c = {d, text, text + strlen(text), NULL};
+    for (;;) {
+        skip_ws(&c);
+        uint32_t sp = 0;
+        uint8_t pe = 0;
+        int ok = 1;
+        sel_t *s = parse_complex(&c, &sp, &pe, &ok);
+        if (!s || !ok || pe || l->n == 16) { l->n = 0; break; }
+        l->s[l->n++] = s;
+        skip_ws(&c);
+        if (c.p < c.end && *c.p == ',') { c.p++; continue; }
+        if (c.p < c.end) l->n = 0;
+        break;
+    }
+    l->next = d->sel_cache;
+    d->sel_cache = l;
+    return l->n ? l : NULL;
+}
+
+int css_matches(web_doc_t *d, const sel_list_t *l, const web_node_t *n)
+{
+    if (!l || !n || n->type != N_ELEM) return 0;
+    for (int i = 0; i < l->n; i++) if (match_sel(d, l->s[i], n)) return 1;
+    return 0;
 }
 
 // ================================================================ sheets
@@ -962,7 +999,8 @@ static int parse_calc(const char **pp, const units_t *u, len_t *out, int fn)
                 if (op == '*') { float k = t.px; t = t2; t.px *= k; t.pct *= k; }   // number * length
                 continue;
             }
-            if (op == '*') { t.px *= f; t.pct *= f; } else if (f) { t.px /= f; t.pct /= f; }
+            if (op == '*' && pct) { t.pct = t.px * f; t.px = 0; }     // a number times a percentage
+            else if (op == '*') { t.px *= f; t.pct *= f; } else if (f) { t.px /= f; t.pct /= f; }
             while (ws_char(*p)) p++;
         }
         acc.px += sign * t.px;
@@ -1350,6 +1388,46 @@ static int align_kw(const char *v)
 
 static void copy_prop(style_t *s, const style_t *from, int prop);
 
+// transform: the translations add up; a scale to 0 hides the box; rotations and the rest are left out
+static void transform(ctx_t *c, const char *v)
+{
+    style_t *s = c->s;
+    s->tr = 0;
+    memset(&s->tr_x, 0, sizeof(s->tr_x));
+    memset(&s->tr_y, 0, sizeof(s->tr_y));
+    for (const char *p = v; *p; ) {
+        while (ws_char(*p)) p++;
+        const char *name = p;
+        while (ident_char((unsigned char)*p)) p++;
+        int nl = (int)(p - name);
+        if (*p != '(') break;
+        p++;
+        len_t a[3];
+        int na = 0;
+        for (;;) {
+            while (ws_char(*p) || *p == ',') p++;
+            if (!*p || *p == ')') { if (*p) p++; break; }
+            len_t l;
+            if (na < 3 && parse_len_at(&p, &c->u, &l)) a[na++] = l;
+            else { while (*p && *p != ',' && *p != ')' && !ws_char(*p)) p++; }   // angles and the like
+        }
+        if (nl == 9 && web_strnieq(name, "translate", 9) && na) {
+            s->tr_x.px += a[0].px; s->tr_x.pct += a[0].pct;
+            if (na > 1) { s->tr_y.px += a[1].px; s->tr_y.pct += a[1].pct; }
+            s->tr |= TR_MOVE;
+        } else if (nl == 11 && web_strnieq(name, "translate3d", 11) && na > 1) {
+            s->tr_x.px += a[0].px; s->tr_x.pct += a[0].pct; s->tr_y.px += a[1].px; s->tr_y.pct += a[1].pct;
+            s->tr |= TR_MOVE;
+        } else if (nl == 10 && web_strnieq(name, "translateX", 10) && na) {
+            s->tr_x.px += a[0].px; s->tr_x.pct += a[0].pct; s->tr |= TR_MOVE;
+        } else if (nl == 10 && web_strnieq(name, "translateY", 10) && na) {
+            s->tr_y.px += a[0].px; s->tr_y.pct += a[0].pct; s->tr |= TR_MOVE;
+        } else if (nl >= 5 && web_strnieq(name, "scale", 5) && na) {
+            for (int i = 0; i < na; i++) if (!a[i].px && !a[i].pct) s->tr |= TR_GONE;
+        }
+    }
+}
+
 static void apply(ctx_t *c, int prop, const char *v)
 {
     style_t *s = c->s;
@@ -1599,6 +1677,7 @@ static void apply(ctx_t *c, int prop, const char *v)
         break;
     case PR_opacity: { int pct; const char *p = v; float o = num_at(&p, &pct); if (p != v) s->opacity = pct ? o / 100 : o; break; }
     case PR_z_index: if (kw(v, "auto") >= 0) s->z_auto = 1; else { s->z_index = atoi(v); s->z_auto = 0; } break;
+    case PR_transform: transform(c, v); break;
     case PR_list_style: case PR_list_style_type: case PR_list_style_position:
         for (const char *p = v; *p; p = next_word(p)) {
             k = kw(p, "disc|circle|square|decimal|lower-alpha|upper-alpha|lower-roman|upper-roman|none|decimal-leading-zero|lower-latin|upper-latin");
@@ -1730,6 +1809,7 @@ static void copy_prop(style_t *s, const style_t *f, int prop)
     case PR_visibility: s->visibility = f->visibility; break;
     case PR_overflow: case PR_overflow_x: case PR_overflow_y: s->overflow = f->overflow; break;
     case PR_opacity: s->opacity = f->opacity; break;
+    case PR_transform: s->tr = f->tr; s->tr_x = f->tr_x; s->tr_y = f->tr_y; break;
     case PR_list_style: case PR_list_style_type: s->list_style = f->list_style; break;
     case PR_flex_direction: s->flex_dir = f->flex_dir; break;
     case PR_flex_grow: s->flex_grow = f->flex_grow; break;
@@ -1989,9 +2069,10 @@ static int pres_hints(web_doc_t *d, web_node_t *n, decl_t *out, char *buf, int b
 
 typedef struct {
     web_doc_t *d;
-    index_t ix;
+    index_t ix, ixp;        // the rules, and those for ::before and ::after (few)
     match_t *m; int nm, capm;
     float root_font;
+    const char *last_media; int last_media_ok;
 } cascade_t;
 
 static void add_match(cascade_t *C, const decl_t *decls, int n, uint32_t spec, uint32_t order, int level)
@@ -2011,8 +2092,7 @@ static void try_rules(cascade_t *C, rule_t **r, int n, web_node_t *e, int pseudo
 {
     for (int i = 0; i < n; i++) {
         rule_t *x = r[i];
-        if (x->pseudo != pseudo) continue;
-        if (x->media && !eval_media(C->d, x->media)) continue;
+        if (x->pseudo != pseudo) continue;      // (rules for other media are not in the index)
         if (!match_sel(C->d, x->sel, e)) continue;
         // the sheet a rule is in decides its level: the engine's (0) or the page's (1)
         add_match(C, x->decls, x->ndecls, x->spec, x->order, x->order >= 0x40000000u ? 0 : 1);
@@ -2022,7 +2102,8 @@ static void try_rules(cascade_t *C, rule_t **r, int n, web_node_t *e, int pseudo
 static void collect(cascade_t *C, web_node_t *e, int pseudo)
 {
     C->nm = 0;
-    index_t *ix = &C->ix;
+    index_t *ix = pseudo ? &C->ixp : &C->ix;
+    if (!ix->b) return;
     if (e->id) { bucket_t *b = bucket_get(ix, 1, e->id, 0, 0); if (b) try_rules(C, b->r, b->n, e, pseudo); }
     if (e->cls) {
         const char *p = e->cls;
@@ -2143,11 +2224,12 @@ static int parse_inline_style(web_doc_t *d, web_node_t *e, decl_t **out)
 static void cascade_node(cascade_t *C, web_node_t *e, const style_t *parent)
 {
     web_doc_t *d = C->d;
-    if (!e->st) e->st = ar_alloc(&d->ar, sizeof(style_t));
+    e->st = ar_alloc(&d->ar, sizeof(style_t));      // the style arena of this pass (css_cascade)
     if (!e->st) return;
     decl_t *inl = NULL;
     int ninl = parse_inline_style(d, e, &inl);
     compute(C, e, e->st, parent, 0, inl, ninl);
+    if (e->tag == T_noscript && d->scripting) e->st->display = D_NONE;     // the page's scripts run
     e->st_before = e->st_after = NULL;
     if (e->st->display != D_NONE) {
         for (int pe = PE_BEFORE; pe <= PE_AFTER; pe++) {
@@ -2166,38 +2248,113 @@ static void cascade_node(cascade_t *C, web_node_t *e, const style_t *parent)
         if (ch->type == N_ELEM) cascade_node(C, ch, e->st);
 }
 
+static void cascade_all(web_doc_t *d);
+
+// Everything a pass allocates (the styles, a style attribute's declarations, custom properties) goes
+// into the style arena, which the next pass frees: scripts that restyle the page often do not make it
+// grow. Elements out of the tree keep a stale style pointer, which nothing reads; they get a new one
+// when they are put back.
 void css_cascade(web_doc_t *d)
+{
+    ar_free(&d->sar);
+    arena_t keep = d->ar;
+    d->ar = d->sar;
+    cascade_all(d);
+    d->sar = d->ar;
+    d->ar = keep;
+}
+
+// a rule into the cascade's index: its @media is settled here, once per pass (not for every element)
+static void cascade_index(cascade_t *C, rule_t *r)
+{
+    if (r->media) {
+        if (r->media != C->last_media) { C->last_media = r->media; C->last_media_ok = eval_media(C->d, r->media); }
+        if (!C->last_media_ok) return;
+    }
+    if (!r->pseudo) { index_rule(&C->ix, r); return; }
+    if (!C->ixp.b) {
+        C->ixp.size = C->ix.size;
+        if (!(C->ixp.b = calloc(C->ixp.size, sizeof(bucket_t)))) return;
+    }
+    index_rule(&C->ixp, r);
+}
+
+// the cascade's state: every rule of every sheet in the index, with the engine's own marked by a high order number
+static int cascade_begin(web_doc_t *d, cascade_t *C)
 {
     static style_t initial;
     init_style(&initial);
     s_initial = &initial;
-    cascade_t C;
-    memset(&C, 0, sizeof(C));
-    C.d = d;
-    C.root_font = 16;
-    // the index: every rule of every sheet, with the engine's own marked by a high order number
+    memset(C, 0, sizeof(*C));
+    C->d = d;
+    C->root_font = 16;
     int total = d->ua.nrules;
     for (int i = 0; i < d->nsheets; i++) total += d->sheets[i].nrules;
-    C.ix.size = 64;
-    while (C.ix.size < total * 2) C.ix.size *= 2;
-    C.ix.b = calloc(C.ix.size, sizeof(bucket_t));
-    if (!C.ix.b) return;
+    C->ix.size = 64;
+    while (C->ix.size < total * 2) C->ix.size *= 2;
+    C->ix.b = calloc(C->ix.size, sizeof(bucket_t));
+    if (!C->ix.b) return 0;
     for (int i = 0; i < d->ua.nrules; i++) {
         rule_t *r = d->ua.rules[i];
         if (r->order < 0x40000000u) r->order += 0x40000000u;
-        index_rule(&C.ix, r);
+        cascade_index(C, r);
     }
     for (int i = 0; i < d->nsheets; i++) {
         sheet_t *sh = &d->sheets[i];
         if (sh->media && !eval_media(d, sh->media)) continue;
-        for (int j = 0; j < sh->nrules; j++) index_rule(&C.ix, sh->rules[j]);
+        for (int j = 0; j < sh->nrules; j++) cascade_index(C, sh->rules[j]);
     }
+    return 1;
+}
+
+static void cascade_end(cascade_t *C)
+{
+    for (int k = 0; k < 2; k++) {
+        index_t *ix = k ? &C->ixp : &C->ix;
+        for (int i = 0; i < ix->size && ix->b; i++) free(ix->b[i].r);
+        free(ix->b);
+        free(ix->any);
+    }
+    free(C->m);
+}
+
+// The style of one element worked out alone (and its ancestors', for what it inherits), when the page's
+// styles are out of date: scripts asking getComputedStyle between changes need no full pass. In the style
+// arena, freed by the next css_cascade. NULL if it cannot be done.
+static const style_t *style_alone(web_doc_t *d, web_node_t *n)
+{
+    web_node_t *chain[80];
+    int k = 0;
+    for (web_node_t *p = n; p && p->type == N_ELEM; p = p->parent) { if (k == 80) return NULL; chain[k++] = p; }
+    if (!k) return NULL;
+    cascade_t C;
+    if (!cascade_begin(d, &C)) return NULL;
+    arena_t keep = d->ar;
+    d->ar = d->sar;
+    const style_t *parent = NULL;
+    style_t *s = NULL;
+    for (int i = k - 1; i >= 0; i--) {
+        s = ar_alloc(&d->ar, sizeof(style_t));
+        if (!s) break;
+        decl_t *inl = NULL;
+        int ninl = parse_inline_style(d, chain[i], &inl);
+        compute(&C, chain[i], s, parent, 0, inl, ninl);
+        if (chain[i]->tag == T_noscript && d->scripting) s->display = D_NONE;
+        parent = s;
+    }
+    d->sar = d->ar;
+    d->ar = keep;
+    cascade_end(&C);
+    return s;
+}
+
+static void cascade_all(web_doc_t *d)
+{
+    cascade_t C;
+    if (!cascade_begin(d, &C)) return;
     for (web_node_t *e = d->root->first; e; e = e->next)
         if (e->type == N_ELEM) cascade_node(&C, e, NULL);
-    for (int i = 0; i < C.ix.size; i++) free(C.ix.b[i].r);
-    free(C.ix.b);
-    free(C.ix.any);
-    free(C.m);
+    cascade_end(&C);
     // the page's background: the root's, else the body's
     uint32_t bg = 0;
     if (d->html && d->html->st) bg = d->html->st->bg_color;
@@ -2260,3 +2417,44 @@ const char web_ua_css[] =
     "ruby{display:inline}rt{font-size:50%}"
     "progress,meter{display:inline-block;width:10em;height:1em;background-color:#ddd}"
     "frameset,frame{display:block}";
+
+// ================================================================ computed values for scripts
+
+static void rgba_str(uint32_t c, char *buf, int size)
+{
+    unsigned a = c >> 24, r = c >> 16 & 255, g = c >> 8 & 255, b = c & 255;
+    if (a == 255) snprintf(buf, size, "rgb(%u, %u, %u)", r, g, b);
+    else snprintf(buf, size, "rgba(%u, %u, %u, %g)", r, g, b, a / 255.0f);
+}
+
+void css_computed(web_doc_t *d, web_node_t *n, const char *prop, char *buf, int size)
+{
+    static const char *const disp[] = {"inline", "block", "list-item", "inline-block", "flex", "inline-flex", "table",
+        "inline-table", "table-row", "table-cell", "table-row-group", "table-header-group", "table-footer-group",
+        "table-column", "table-column-group", "table-caption", "none", "contents", "grid", "inline-grid"};
+    static const char *const pos[] = {"static", "relative", "absolute", "fixed", "sticky"};
+    buf[0] = 0;
+    if (size < 2) return;
+    // sizes need the layout (the caller saw to it); the rest only this element's style
+    int sized = !strcmp(prop, "width") || !strcmp(prop, "height");
+    const style_t *s = sized || (d->styled && n->st) ? n->st : style_alone(d, n);
+    if (!s) return;
+    if (prop[0] == '-' && prop[1] == '-') {
+        const char *v = var_lookup(s, prop, (int)strlen(prop));
+        if (v) snprintf(buf, size, "%s", v);
+        return;
+    }
+    if (!strcmp(prop, "display")) snprintf(buf, size, "%s", s->display < sizeof(disp) / sizeof(disp[0]) ? disp[s->display] : "block");
+    else if (!strcmp(prop, "position")) snprintf(buf, size, "%s", s->position < 5 ? pos[s->position] : "static");
+    else if (!strcmp(prop, "visibility")) snprintf(buf, size, "%s", s->visibility ? "hidden" : "visible");
+    else if (!strcmp(prop, "color")) rgba_str(s->color, buf, size);
+    else if (!strcmp(prop, "background-color")) rgba_str(s->bg_color, buf, size);
+    else if (!strcmp(prop, "font-size")) snprintf(buf, size, "%gpx", s->font_size);
+    else if (!strcmp(prop, "opacity")) snprintf(buf, size, "%g", s->opacity);
+    else if (!strcmp(prop, "width") || !strcmp(prop, "height")) {
+        int x, y, w, h;
+        if (web_rect(d, n, &x, &y, &w, &h)) snprintf(buf, size, "%dpx", prop[0] == 'w' ? w : h);
+        else snprintf(buf, size, "auto");
+    } else if (!strcmp(prop, "text-shadow") || !strcmp(prop, "box-shadow") || !strcmp(prop, "transform") ||
+               !strcmp(prop, "filter") || !strcmp(prop, "background-image")) snprintf(buf, size, "none");
+}

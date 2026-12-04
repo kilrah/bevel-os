@@ -75,7 +75,23 @@ struct web_node {
     int16_t img;            // index into doc->images, -1
     float imin, imax;       // min-content and max-content widths of the margin box
     uint32_t igen;          // the layout pass they were measured in
+    void *js;               // its script object (js.c), or NULL
+    uint8_t jsf;            // JSF_*
 };
+enum { JSF_RUN = 1, JSF_QUEUED = 2 };   // a <script> that has run, or is waiting to
+
+// changing the tree (scripts): these mark the document for a new style pass and layout
+void dom_detach(web_node_t *c);
+void dom_insert(web_doc_t *d, web_node_t *parent, web_node_t *c, web_node_t *before);   // before NULL: at the end
+void dom_remove_attr(web_doc_t *d, web_node_t *n, const char *name);
+void dom_changed(web_doc_t *d);
+// HTML into a new list of nodes put into parent before 'before' (NULL: at the end), as innerHTML does
+void dom_parse_fragment(web_doc_t *d, web_node_t *parent, web_node_t *before, const char *s, int len);
+// the HTML of a node (outer) or of its children; allocated, NUL-terminated
+char *dom_serialize(const web_node_t *n, int outer, int *len);
+// all the text under n as it is (textContent); allocated
+char *dom_text_raw(const web_node_t *n, int *len);
+web_node_t *dom_clone(web_doc_t *d, const web_node_t *n, int deep);
 
 enum { LF_BOX = 1, LF_ABS = 2, LF_FLOAT = 4, LF_INLINE_BOX = 8, LF_HIDDEN = 16, LF_REPLACED = 32, LF_IN_RUN = 64,
        LF_MEASURED = 128 };
@@ -89,6 +105,13 @@ int  dom_is_ancestor(const web_node_t *a, const web_node_t *n);     // a is n or
 web_node_t *dom_next(web_node_t *n, web_node_t *root);              // pre-order walk
 
 // ---------------------------------------------------------------- CSS
+
+// selectors for scripts (querySelector, matches): a parsed list, kept in the document's arena
+typedef struct sel_list sel_list_t;
+sel_list_t *css_parse_selectors(web_doc_t *d, const char *text);    // NULL if it is not valid
+int css_matches(web_doc_t *d, const sel_list_t *l, const web_node_t *n);
+// a computed value as scripts see it (getComputedStyle): "display", "--name"...; "" if not known
+void css_computed(web_doc_t *d, web_node_t *n, const char *prop, char *buf, int size);
 
 // a length: px + pct% of the reference, or auto/none
 enum { LK_LEN = 0, LK_AUTO, LK_NONE, LK_CONTENT };
@@ -142,7 +165,13 @@ typedef struct style {
     cvar_t *vars;
     uint8_t has_vert_len, has_grad;
     uint8_t masked;                     // a mask-image (icons): its background is not drawn
+    uint8_t tr;                         // transform: TR_MOVE (translate by tr_x, tr_y), TR_GONE (scaled to nothing)
+    len_t tr_x, tr_y;                   // percentages of the box's own size
 } style_t;
+enum { TR_MOVE = 1, TR_GONE = 2 };
+// where a transform moves a box (only translations are done)
+static inline float tr_dx(const web_node_t *n) { const style_t *s = n->st; return s && (s->tr & TR_MOVE) ? s->tr_x.px + s->tr_x.pct * n->w / 100 : 0; }
+static inline float tr_dy(const web_node_t *n) { const style_t *s = n->st; return s && (s->tr & TR_MOVE) ? s->tr_y.px + s->tr_y.pct * n->h / 100 : 0; }
 
 // a parsed style sheet
 typedef struct sel sel_t;
@@ -194,6 +223,9 @@ typedef struct {
     uint8_t kind;           // WEB_RES_*
     int16_t sheet;          // for a style sheet: its index in doc->sheets
     web_image_t *img;
+    char *text; int len;    // a script's text (WEB_RES_SCRIPT)
+    // a script's request (WEB_RES_FETCH): method, headers, body
+    char *method, *headers, *body; int body_len;
 } res_t;
 enum { RS_WAIT, RS_ASKED, RS_DONE, RS_FAILED };
 
@@ -242,13 +274,27 @@ struct web_doc {
     uint32_t bg;
     web_node_t *focus;
     int measuring;
+    arena_t sar;            // what a style pass allocates (styles, a style attribute's declarations): freed by the next
+    int changed;            // scripts changed the page since web_changed() last said so
+    struct js *js;          // the scripts' state (js.c), or NULL
+    int view_x, view_y;     // the part of the page in view (web_set_view), for scripts
+    struct sel_list *sel_cache;     // selectors scripts used (css_parse_selectors)
 };
 
 int  layout_doc(web_doc_t *d, int width, int height);
+void layout_now(web_doc_t *d);        // lay out again now, if something changed, at the last size (scripts measuring)
 void paint_doc(web_doc_t *d, uint16_t *fb, int stride, int x, int y, int w, int h, int sx, int sy);
 int  node_abs_pos(web_node_t *n, float *x, float *y);   // a box's border box in document coordinates
 int  web_res_add(web_doc_t *d, const char *url, int kind);
+int  web_res_new(web_doc_t *d, const char *url, int kind);     // always a new one (a script's request)
+void dom_styles(web_doc_t *d);                   // the page's style sheets (again, after scripts changed them)
 char *web_data_url(const char *url, int *len);   // the index of a resource (added once)
+
+// scripts (js.c)
+void js_doc_loaded(web_doc_t *d);                // after parsing: queue the page's scripts
+void js_doc_free(web_doc_t *d);
+void js_script_inserted(web_doc_t *d, web_node_t *n);   // a <script> went into the document
+void js_resource_done(web_doc_t *d, int id);     // a script's file or a fetch answer arrived
 void url_resolve(const char *base, const char *href, char *out, int n);
 
 // small helpers

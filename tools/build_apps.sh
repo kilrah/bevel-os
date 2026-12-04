@@ -40,11 +40,23 @@ for src in apps/*.c; do
     Browser) FLAGS="-Wno-format-truncation" ;;
     *) FLAGS="" ;;
   esac
-  # the P4's browser has the page engine (apps/web, with third_party/stb): layout and painting want -O2
+  # the P4's browser has the page engine (apps/web, with third_party/stb) and runs scripts with QuickJS
+  # (third_party/quickjs): layout and painting want -O2. QuickJS is compiled on its own (its own warnings,
+  # and it changes rarely) into build/apps-qjs, with -Os: at -O2 it is 190 KB bigger, and the firmware
+  # carries the program (it would leave the P4's 4 MB app partition almost full).
   MORE=""
   if [ "$name" = "Browser" ] && [ "$TARGET" = "esp32p4" ]; then
-    FLAGS="$FLAGS -O2 -Wno-unused-function -DWEB_ENGINE=1 -Iapps/web -Ithird_party/stb"
-    MORE="apps/web/*.c"
+    FLAGS="$FLAGS -O2 -Wno-unused-function -DWEB_ENGINE=1 -DBEVEL_OS=1 -Iapps/web -Ithird_party/stb -Ithird_party/quickjs"
+    QJS=build/apps-qjs
+    mkdir -p "$QJS"
+    for q in quickjs cutils dtoa libregexp libunicode; do
+      if [ ! -f "$QJS/$q.o" ] || [ "third_party/quickjs/$q.c" -nt "$QJS/$q.o" ]; then
+        $CC $ARCH -Os -fPIC -fdata-sections -ffunction-sections -fvisibility=hidden $DEFINES -DBEVEL_OS=1 \
+            '-DCONFIG_VERSION="2026-06-04"' -w -Wno-incompatible-pointer-types -c "third_party/quickjs/$q.c" -o "$QJS/$q.o" || exit 1
+      fi
+      MORE="$MORE $QJS/$q.o"
+    done
+    MORE="apps/web/*.c $MORE"
   fi
   $CC $ARCH -Os $FLAGS -Wall -fPIC -shared -nostartfiles -nostdlib -e bevel_entry $DEFINES \
       -fdata-sections -ffunction-sections -Wl,--gc-sections -fvisibility=hidden \

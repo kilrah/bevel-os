@@ -222,8 +222,13 @@ C and a little assembly). The full description is in [docs/OS-REPORT.md](docs/OS
   float, flex, table and positioned layout, TrueType text (Noto fonts in `/disk/System/Fonts`), PNG,
   JPEG, GIF and BMP pictures, and forms sent with GET or POST, painted in true colour on the
   window's RGB565 layer. The style sheets and pictures a page needs are fetched, and decoded, by
-  the program's second thread. On the S3 (no true-colour layer) the browser lays HTML out as text:
-  headings, lists, links, preformatted text and simple search forms.
+  the program's second thread. The pages' JavaScript runs in QuickJS (`third_party/quickjs/`,
+  `apps/web/js.c` and `apps/web/prelude.js`): the DOM, events, timers, `fetch` and
+  `XMLHttpRequest`, `localStorage` (kept in `/disk/System/Browser`) and `getComputedStyle`, enough
+  for WLED's own web page. Scripts run on a 512 KB stack in PSRAM (the interface's
+  `big_stack_call`, version 7); File > Run scripts turns them off. On the S3 (no true-colour layer)
+  the browser lays HTML out as text: headings, lists, links, preformatted text and simple search
+  forms.
 - **Bundled files** (`main/storage.c`, `tools/pack_bundle.py`): the programs, sample files and fonts
   the firmware puts on the drive are zlib-compressed at build time and inflated by the
   decompressor in the chip's ROM as they are written, which saves about 600 KB of the app
@@ -408,11 +413,15 @@ To rebuild `Doom.elf` from source: `tools/build_doom.sh esp32s3` or `tools/build
   DVD reached about 770 KB/s on the P4, and a floppy reads at about 25 KB/s, the drive's own speed.
   Audio CDs are not mounted (they have no files): the Player plays them. A floppy disk is not
   formatted from the OS.
-- **The browser runs no JavaScript:** pages built by scripts (Google search, WLED's own web page)
-  show only what their HTML has; typing words in the address bar searches FrogFind instead. On the
-  S3 it is text only (no pictures or style sheets). Text fields are filled in through a dialog, a
-  list choice moves to the next option on each click, SVG pictures are not drawn, and a page's
-  files are fetched one at a time.
+- **The browser's scripts are P4 only and slow on big pages:** WLED's page takes several seconds
+  to load (each full style pass over its 2,200 elements takes about 0.2 s), and every change a
+  script makes is followed by a full style pass and layout. WebSocket is not there (WLED falls back
+  to requests). Boxes that scroll inside the page (`overflow: auto`) cannot be scrolled, so WLED's
+  panels show only their top; CSS transforms only move boxes (no rotation or scaling). On the S3 the
+  browser is text only (no pictures, style sheets or scripts). Text fields are filled in through a
+  dialog, a list choice moves to the next option on each click, SVG pictures are not drawn (WLED's
+  colour wheel among them), and a page's files are fetched one at a time. Typing words in the
+  address bar searches FrogFind.
 - **The Wi-Fi password is stored in plain text** on the drive (`/disk/System/wifi.ini`).
 - **Loadable apps** get a canvas, events, files and a message box, but cannot create toolkit
   widgets. An app that faults inside an OS call (for example, a bad pointer passed to a file call)
@@ -475,8 +484,8 @@ disk/            files the firmware embeds and writes to the drive (Apps/esp32s3
                  hold the prebuilt ELF programs, plus Welcome.txt, Bevel.bmp and the chime)
 tools/           bv.py serial tool, build/flash scripts (they take a target), tests (kbtest.py,
                  powercut.py), asset sources
-third_party/     doomgeneric (GPL v2); minimp3 (CC0) for the music player; the Doom WAD is fetched,
-                 not committed
+third_party/     doomgeneric (GPL v2); minimp3 (CC0) for the music player; stb (public domain) and
+                 QuickJS (MIT) for the browser; the Doom WAD is fetched, not committed
 enclosure/       Blender scripts, STLs and renders for the 3D-printed box
 captures/        framebuffer screenshots from the real board
 docs/            design notes, performance log, hardware notes, the build brief, session summaries,

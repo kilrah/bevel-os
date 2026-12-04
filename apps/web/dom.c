@@ -73,8 +73,8 @@ float web_ceil(float v) { int i = (int)v; return (float)(v > i ? i + 1 : i); }
 void web_sort(void *base, int n, int size, int (*cmp)(const void *, const void *))
 {
     if (n < 2) return;
-    char *a = base, *tmp = malloc((size_t)n * size);
-    if (!tmp) {     // insertion sort, in place
+    char *a = base, *tmp = n > 16 && size <= 64 ? malloc((size_t)n * size) : NULL;
+    if (!tmp) {     // insertion sort, in place: short lists (most), or no memory
         char t[64];
         if (size > (int)sizeof(t)) return;
         for (int i = 1; i < n; i++)
@@ -654,25 +654,11 @@ static const char *find_ci(const char *p, const char *end, const char *what)
     return NULL;
 }
 
-static void parse_html(web_doc_t *d, const char *s, int len)
+static void parse_run(parser_t *P, const char *s, int len)
 {
-    parser_t *P = calloc(1, sizeof(parser_t));
-    if (!P) return;
-    P->d = d;
+    web_doc_t *d = P->d;
     P->s = s;
     P->end = s + len;
-    d->html = dom_new(d, N_ELEM);
-    d->html->tag = T_html;
-    d->html->name = "html";
-    dom_append(d->root, d->html);
-    d->head = dom_new(d, N_ELEM);
-    d->head->tag = T_head;
-    d->head->name = "head";
-    dom_append(d->html, d->head);
-    P->stack[0] = d->root;
-    P->stack[1] = d->html;
-    P->stack[2] = d->head;
-    P->sp = 3;
     const char *p = s, *end = s + len, *text = p;
     while (p < end) {
         if (*p != '<') { p++; continue; }
@@ -751,8 +737,231 @@ static void parse_html(web_doc_t *d, const char *s, int len)
         }
     }
     add_text(P, text, (int)(p - text), 0);
+}
+
+static void parse_html(web_doc_t *d, const char *s, int len)
+{
+    parser_t *P = calloc(1, sizeof(parser_t));
+    if (!P) return;
+    P->d = d;
+    d->html = dom_new(d, N_ELEM);
+    d->html->tag = T_html;
+    d->html->name = "html";
+    dom_append(d->root, d->html);
+    d->head = dom_new(d, N_ELEM);
+    d->head->tag = T_head;
+    d->head->name = "head";
+    dom_append(d->html, d->head);
+    P->stack[0] = d->root;
+    P->stack[1] = d->html;
+    P->stack[2] = d->head;
+    P->sp = 3;
+    parse_run(P, s, len);
     ensure_body(P);
     free(P);
+}
+
+void dom_parse_fragment(web_doc_t *d, web_node_t *parent, web_node_t *before, const char *s, int len)
+{
+    parser_t *P = calloc(1, sizeof(parser_t));
+    if (!P) return;
+    // parsed into a stand-in for the parent (the same tag, so a <tr> goes into a table as it would there)
+    web_node_t *tmp = dom_new(d, N_ELEM);
+    if (!tmp) { free(P); return; }
+    tmp->tag = parent->type == N_ELEM ? parent->tag : T_div;
+    tmp->name = parent->type == N_ELEM ? parent->name : "div";
+    P->d = d;
+    P->in_body = 1;
+    P->stack[0] = P->stack[1] = P->stack[2] = tmp;
+    P->sp = 3;
+    parse_run(P, s, len);
+    free(P);
+    for (web_node_t *n = tmp; n; n = dom_next(n, tmp))
+        if (n->type == N_ELEM) {
+            for (attr_t *a = n->attrs; a; a = a->next) {
+                if (!strcmp(a->name, "id")) n->id = a->value;
+                else if (!strcmp(a->name, "class")) n->cls = a->value;
+            }
+            if (n->tag == T_script) n->jsf |= JSF_RUN;     // scripts put in with innerHTML do not run
+        }
+    while (tmp->first) dom_insert(d, parent, tmp->first, before);
+}
+
+// ================================================================ changing the tree
+
+void dom_changed(web_doc_t *d)
+{
+    d->styled = 0;
+    d->laid = 0;
+    d->changed = 1;
+}
+
+void dom_detach(web_node_t *c)
+{
+    web_node_t *p = c->parent;
+    if (!p) return;
+    if (c->prev) c->prev->next = c->next; else p->first = c->next;
+    if (c->next) c->next->prev = c->prev; else p->last = c->prev;
+    c->parent = c->prev = c->next = NULL;
+}
+
+void dom_insert(web_doc_t *d, web_node_t *p, web_node_t *c, web_node_t *before)
+{
+    if (before && before->parent != p) before = NULL;
+    if (before == c || dom_is_ancestor(c, p)) return;     // not into itself
+    dom_detach(c);
+    if (!before) dom_append(p, c);
+    else {
+        c->parent = p;
+        c->next = before;
+        c->prev = before->prev;
+        if (before->prev) before->prev->next = c; else p->first = c;
+        before->prev = c;
+    }
+    dom_changed(d);
+    if (d->js && dom_is_ancestor(d->root, c))
+        for (web_node_t *x = c; x; x = dom_next(x, c))
+            if (x->type == N_ELEM && x->tag == T_script && !(x->jsf & (JSF_RUN | JSF_QUEUED))) js_script_inserted(d, x);
+}
+
+void dom_remove_attr(web_doc_t *d, web_node_t *n, const char *name)
+{
+    for (attr_t **pp = &n->attrs; *pp; pp = &(*pp)->next)
+        if (!strcmp((*pp)->name, name)) { *pp = (*pp)->next; break; }
+    if (!strcmp(name, "id")) n->id = NULL;
+    else if (!strcmp(name, "class")) n->cls = NULL;
+    dom_changed(d);
+}
+
+web_node_t *dom_clone(web_doc_t *d, const web_node_t *n, int deep)
+{
+    web_node_t *c = dom_new(d, n->type);
+    if (!c) return NULL;
+    c->tag = n->tag;
+    c->name = n->name;
+    if (n->text) { c->text = ar_strndup(&d->ar, n->text, n->text_len); c->text_len = n->text_len; }
+    for (attr_t *a = n->attrs; a; a = a->next) dom_set_attr(d, c, a->name, a->value);
+    c->value = n->value;
+    c->checked = n->checked;
+    c->selected = n->selected;
+    c->jsf = n->jsf & JSF_RUN;
+    if (deep)
+        for (web_node_t *k = n->first; k; k = k->next) {
+            web_node_t *kc = dom_clone(d, k, 1);
+            if (kc) dom_append(c, kc);
+        }
+    return c;
+}
+
+// ================================================================ serializing
+
+typedef struct { char *b; int n, cap, fail; } sbuf_t;
+
+static void sb_put(sbuf_t *sb, const char *s, int n)
+{
+    if (sb->fail || n < 0) return;
+    if (sb->n + n + 1 > sb->cap) {
+        int nc = sb->cap ? sb->cap * 2 : 256;
+        while (nc < sb->n + n + 1) nc *= 2;
+        char *nb = realloc(sb->b, nc);
+        if (!nb) { sb->fail = 1; return; }
+        sb->b = nb;
+        sb->cap = nc;
+    }
+    memcpy(sb->b + sb->n, s, n);
+    sb->n += n;
+    sb->b[sb->n] = 0;
+}
+static void sb_str(sbuf_t *sb, const char *s) { sb_put(sb, s, (int)strlen(s)); }
+
+static void sb_esc(sbuf_t *sb, const char *s, int n, int attr)
+{
+    int run = 0;
+    for (int i = 0; i < n; i++) {
+        const char *e = NULL;
+        switch (s[i]) {
+        case '&': e = "&amp;"; break;
+        case '<': if (!attr) e = "&lt;"; break;
+        case '>': if (!attr) e = "&gt;"; break;
+        case '"': if (attr) e = "&quot;"; break;
+        }
+        if (!e) continue;
+        sb_put(sb, s + run, i - run);
+        sb_str(sb, e);
+        run = i + 1;
+    }
+    sb_put(sb, s + run, n - run);
+}
+
+static int raw_text_tag(int t) { return t == T_script || t == T_style || t == T_xmp || t == T_plaintext || t == T_iframe || t == T_noscript; }
+
+static void ser_children(sbuf_t *sb, const web_node_t *n);
+
+static void ser_node(sbuf_t *sb, const web_node_t *n)
+{
+    switch (n->type) {
+    case N_TEXT:
+        if (n->parent && n->parent->type == N_ELEM && raw_text_tag(n->parent->tag)) sb_put(sb, n->text, n->text_len);
+        else sb_esc(sb, n->text, n->text_len, 0);
+        return;
+    case N_COMMENT:
+        sb_str(sb, "<!--");
+        sb_put(sb, n->text, n->text_len);
+        sb_str(sb, "-->");
+        return;
+    case N_DOC:
+        ser_children(sb, n);
+        return;
+    }
+    sb_str(sb, "<");
+    sb_str(sb, n->name);
+    for (attr_t *a = n->attrs; a; a = a->next) {
+        sb_str(sb, " ");
+        sb_str(sb, a->name);
+        sb_str(sb, "=\"");
+        sb_esc(sb, a->value, (int)strlen(a->value), 1);
+        sb_str(sb, "\"");
+    }
+    sb_str(sb, ">");
+    if (is_void(n->tag)) return;
+    ser_children(sb, n);
+    sb_str(sb, "</");
+    sb_str(sb, n->name);
+    sb_str(sb, ">");
+}
+
+static void ser_children(sbuf_t *sb, const web_node_t *n)
+{
+    for (const web_node_t *c = n->first; c; c = c->next) ser_node(sb, c);
+}
+
+char *dom_serialize(const web_node_t *n, int outer, int *len)
+{
+    sbuf_t sb = {0};
+    sb_put(&sb, "", 0);
+    if (outer) ser_node(&sb, n); else ser_children(&sb, n);
+    if (!sb.b) sb.b = calloc(1, 1);
+    if (len) *len = sb.b ? sb.n : 0;
+    return sb.b;
+}
+
+static void text_raw(sbuf_t *sb, const web_node_t *n)
+{
+    for (const web_node_t *c = n->first; c; c = c->next) {
+        if (c->type == N_TEXT) sb_put(sb, c->text, c->text_len);
+        else if (c->type == N_ELEM) text_raw(sb, c);
+    }
+}
+
+char *dom_text_raw(const web_node_t *n, int *len)
+{
+    sbuf_t sb = {0};
+    sb_put(&sb, "", 0);
+    if (n->type == N_TEXT || n->type == N_COMMENT) sb_put(&sb, n->text, n->text_len);
+    else text_raw(&sb, n);
+    if (!sb.b) sb.b = calloc(1, 1);
+    if (len) *len = sb.b ? sb.n : 0;
+    return sb.b;
 }
 
 // ================================================================ the document
@@ -839,6 +1048,63 @@ static void meta_scan(web_doc_t *d)
     }
 }
 
+// The page's style sheets, in document order: <style> and <link rel=stylesheet>. Called again when
+// scripts add or change a <style>: a <link> whose file was asked for keeps its sheet.
+void dom_styles(web_doc_t *d)
+{
+    int count = 0;
+    for (web_node_t *n = d->root; n; n = dom_next(n, d->root))
+        if (n->type == N_ELEM && (n->tag == T_style || n->tag == T_link)) count++;
+    sheet_t *old = d->sheets;
+    int nold = d->nsheets;
+    sheet_t *sheets = calloc(count + 1, sizeof(sheet_t));
+    if (!sheets) return;
+    int ns = 0;
+    for (web_node_t *n = d->root; n; n = dom_next(n, d->root)) {
+        if (n->type != N_ELEM) continue;
+        const char *media = dom_attr(n, "media");
+        if (n->tag == T_style) {
+            const char *ty = dom_attr(n, "type");
+            if (ty && *ty && !web_strieq(ty, "text/css")) continue;
+            sheet_t *sh = &sheets[ns++];
+            sh->origin = 1;
+            int tl;
+            char *t = dom_text_raw(n, &tl);
+            if (t) { css_parse_sheet(d, sh, t, tl, NULL, media); free(t); }
+        } else if (n->tag == T_link) {
+            const char *rel = dom_attr(n, "rel"), *href = dom_attr(n, "href");
+            if (!rel || !href || !*href) continue;
+            // "stylesheet" among the words of rel, and not an alternate one
+            char r[64];
+            snprintf(r, sizeof(r), " %s ", rel);
+            for (char *c = r; *c; c++) *c = lc((unsigned char)*c);
+            if (!strstr(r, " stylesheet ") || strstr(r, " alternate ")) continue;
+            if (media && (strstr(media, "print") && !strstr(media, "screen") && !strstr(media, "all"))) continue;
+            char u[1024];
+            url_resolve(d->base ? d->base : d->url, href, u, sizeof(u));
+            if (!u[0]) continue;
+            int sh = ns++;
+            sheets[sh].origin = 1;
+            sheets[sh].media = media;
+            int r_ = web_res_add(d, u, WEB_RES_CSS);
+            if (r_ < 0) continue;
+            // the sheet it had: its rules move over
+            if (d->res[r_].sheet >= 0 && d->res[r_].sheet < nold) {
+                sheet_t *o = &old[d->res[r_].sheet];
+                sheets[sh].rules = o->rules; sheets[sh].nrules = o->nrules; sheets[sh].cap = o->cap;
+                o->rules = NULL;
+            }
+            d->res[r_].sheet = sh;
+        }
+    }
+    for (int i = 0; i < nold; i++) free(old[i].rules);
+    free(old);
+    d->sheets = sheets;
+    d->nsheets = ns;
+    d->styled = 0;
+    d->laid = 0;
+}
+
 web_doc_t *web_load(const char *data, int len, const char *url, const char *ctype, int plain_text)
 {
     web_doc_t *d = calloc(1, sizeof(web_doc_t));
@@ -847,6 +1113,7 @@ web_doc_t *web_load(const char *data, int len, const char *url, const char *ctyp
     d->url = ar_strndup(&d->ar, url ? url : "", url ? strlen(url) : 0);
     d->root = dom_new(d, N_DOC);
     d->bg = 0xFFFFFF;
+    d->scripting = web_scripts_on();
     if (!d->url || !d->root) { web_free(d); return NULL; }
     // the character set: the server's word, else a <meta> near the top, else a guess
     char *conv = NULL;
@@ -897,49 +1164,23 @@ web_doc_t *web_load(const char *data, int len, const char *url, const char *ctyp
         css_parse_sheet(d, &d->ua, q, sizeof(q) - 1, "", NULL);
     }
     d->ua.origin = 0;
-    int count = 0;
-    for (web_node_t *n = d->root; n; n = dom_next(n, d->root))
-        if (n->type == N_ELEM && (n->tag == T_style || n->tag == T_link)) count++;
-    d->sheets = calloc(count + 1, sizeof(sheet_t));
-    s_mem += (count + 1) * sizeof(sheet_t);
-    for (web_node_t *n = d->root; n && d->sheets; n = dom_next(n, d->root)) {
-        if (n->type != N_ELEM) continue;
-        const char *media = dom_attr(n, "media");
-        if (n->tag == T_style) {
-            const char *ty = dom_attr(n, "type");
-            if (ty && *ty && !web_strieq(ty, "text/css")) continue;
-            sheet_t *sh = &d->sheets[d->nsheets++];
-            sh->origin = 1;
-            if (n->first && n->first->type == N_TEXT)
-                css_parse_sheet(d, sh, n->first->text, n->first->text_len, NULL, media);
-        } else if (n->tag == T_link) {
-            const char *rel = dom_attr(n, "rel"), *href = dom_attr(n, "href");
-            if (!rel || !href || !*href) continue;
-            // "stylesheet" among the words of rel, and not an alternate one
-            char r[64];
-            snprintf(r, sizeof(r), " %s ", rel);
-            for (char *c = r; *c; c++) *c = lc((unsigned char)*c);
-            if (!strstr(r, " stylesheet ") || strstr(r, " alternate ")) continue;
-            if (media && (strstr(media, "print") && !strstr(media, "screen") && !strstr(media, "all"))) continue;
-            char u[1024];
-            url_resolve(d->base ? d->base : d->url, href, u, sizeof(u));
-            if (!u[0]) continue;
-            int sh = d->nsheets++;
-            d->sheets[sh].origin = 1;
-            int r_ = web_res_add(d, u, WEB_RES_CSS);
-            if (r_ >= 0) d->res[r_].sheet = sh;
-            d->sheets[sh].media = media;
-        }
-    }
+    dom_styles(d);
+    if (d->scripting) js_doc_loaded(d);
     return d;
 }
 
 void web_free(web_doc_t *d)
 {
     if (!d) return;
+    js_doc_free(d);
     for (int i = 0; i < d->nres; i++) {
-        free(d->res[i].url);
-        web_image_free(d->res[i].img);
+        res_t *r = &d->res[i];
+        free(r->url);
+        web_image_free(r->img);
+        free(r->text);
+        free(r->method);
+        free(r->headers);
+        free(r->body);
     }
     free(d->res);
     s_mem -= d->nres * (int)sizeof(res_t);
@@ -949,6 +1190,7 @@ void web_free(web_doc_t *d)
     free(d->inline_sheet.rules);
     free(d->frags);
     free(d->ltext);
+    ar_free(&d->sar);
     ar_free(&d->ar);
     s_mem -= sizeof(web_doc_t);
     free(d);
@@ -964,6 +1206,12 @@ int web_res_add(web_doc_t *d, const char *url, int kind)
 {
     if (!url || !*url) return -1;
     for (int i = 0; i < d->nres; i++) if (d->res[i].kind == kind && !strcmp(d->res[i].url, url)) return i;
+    return web_res_new(d, url, kind);
+}
+
+int web_res_new(web_doc_t *d, const char *url, int kind)
+{
+    if (!url || !*url) return -1;
     if ((d->nres & 15) == 0) {
         res_t *r = realloc(d->res, (d->nres + 16) * sizeof(res_t));
         if (!r) return -1;
@@ -982,17 +1230,17 @@ int web_res_add(web_doc_t *d, const char *url, int kind)
 int web_next_request(web_doc_t *d, int *id, char *url, int size, int *kind)
 {
     if (!d) return 0;
-    // style sheets first: the page's layout waits for them
+    // style sheets, scripts and the scripts' requests first: the page waits for them
     for (int pass = 0; pass < 2; pass++)
         for (int i = 0; i < d->nres; i++) {
             res_t *r = &d->res[i];
-            if (r->state != RS_WAIT || (pass == 0 && r->kind != WEB_RES_CSS)) continue;
-            if (web_strnieq(r->url, "data:", 5)) {
+            if (r->state != RS_WAIT || (pass == 0 && r->kind == WEB_RES_IMAGE)) continue;
+            if (web_strnieq(r->url, "data:", 5) && r->kind != WEB_RES_FETCH) {
                 // in the address itself
                 int len = 0;
                 char *data = web_data_url(r->url, &len);
                 r->state = RS_ASKED;
-                if (r->kind == WEB_RES_CSS) web_resource_css(d, i, data, len);
+                if (r->kind != WEB_RES_IMAGE) web_resource_text(d, i, data, len);
                 else web_resource_image(d, i, data ? web_image_decode(data, len) : NULL);
                 free(data);
                 r = &d->res[i];
@@ -1007,11 +1255,17 @@ int web_next_request(web_doc_t *d, int *id, char *url, int size, int *kind)
     return 0;
 }
 
-void web_resource_css(web_doc_t *d, int id, const char *text, int len)
+void web_resource_text(web_doc_t *d, int id, const char *text, int len)
 {
     if (!d || id < 0 || id >= d->nres) return;
     res_t *r = &d->res[id];
+    if (r->kind == WEB_RES_FETCH) { web_resource_answer(d, id, text ? 200 : -2, "", "", text, len); return; }
     r->state = text ? RS_DONE : RS_FAILED;
+    if (r->kind == WEB_RES_SCRIPT) {
+        if (text && (r->text = malloc(len + 1)) != NULL) { memcpy(r->text, text, len); r->text[len] = 0; r->len = len; }
+        js_resource_done(d, id);
+        return;
+    }
     if (text && r->sheet >= 0 && r->sheet < d->nsheets) {
         css_parse_sheet(d, &d->sheets[r->sheet], text, len, r->url, d->sheets[r->sheet].media);
         d->styled = 0;

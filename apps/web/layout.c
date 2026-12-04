@@ -2114,8 +2114,8 @@ int node_abs_pos(web_node_t *n, float *x, float *y)
     float ox = 0, oy = 0;
     int guard = 0;
     while (n && guard++ < 300) {
-        ox += n->x;
-        oy += n->y;
+        ox += n->x + tr_dx(n);
+        oy += n->y + tr_dy(n);
         if (!n->lc) break;
         n = n->lc;
     }
@@ -2128,3 +2128,8 @@ int web_layout(web_doc_t *d, int width, int height) { return layout_doc(d, width
 int web_doc_height(web_doc_t *d) { return d ? d->doc_h : 0; }
 int web_doc_width(web_doc_t *d) { return d ? d->doc_w : 0; }
 uint32_t web_background(web_doc_t *d) { return d ? d->bg : 0xFFFFFF; }
+
+void layout_now(web_doc_t *d)
+{
+    if (d && d->lay_w > 0 && (!d->styled || !d->laid)) layout_doc(d, d->lay_w, d->lay_h);
+}

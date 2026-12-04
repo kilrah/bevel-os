@@ -125,3 +125,25 @@ char *web_data_url(const char *url, int *len)
     *len = o;
     return out;
 }
+
+// gzip (RFC 1952): a header, a deflate stream (inflated by stb_image's zlib), a trailer
+char *web_gunzip(const void *data, int len, int *out_len)
+{
+    const unsigned char *p = data, *end = p + len;
+    if (len < 18 || p[0] != 0x1F || p[1] != 0x8B || p[2] != 8) return NULL;
+    int flags = p[3];
+    p += 10;
+    if (flags & 4) { if (end - p < 2) return NULL; p += 2 + (p[0] | p[1] << 8); }   // FEXTRA
+    if (flags & 8) { while (p < end && *p) p++; p++; }                              // FNAME
+    if (flags & 16) { while (p < end && *p) p++; p++; }                             // FCOMMENT
+    if (flags & 2) p += 2;                                                          // FHCRC
+    if (p >= end) return NULL;
+    int n = 0;
+    char *out = stbi_zlib_decode_noheader_malloc((const char *)p, (int)(end - p), &n);
+    if (!out) return NULL;
+    char *z = realloc(out, n + 1);
+    if (!z) { free(out); return NULL; }
+    z[n] = 0;
+    if (out_len) *out_len = n;
+    return z;
+}

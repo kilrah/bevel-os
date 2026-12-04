@@ -26,12 +26,20 @@ const char *web_url(web_doc_t *d);
 // <meta http-equiv="refresh"> to another address: that address (absolute), or NULL
 const char *web_refresh(web_doc_t *d, int *delay_s);
 
-// Resources the document wants (style sheets, images): the program fetches each and hands back
-// the answer. web_next_request gives one not asked for yet: 1 and its id, address and kind, or 0.
-enum { WEB_RES_CSS = 1, WEB_RES_IMAGE = 2 };
+// Resources the document wants (style sheets, images, scripts, and the requests scripts make): the
+// program fetches each and hands back the answer. web_next_request gives one not asked for yet: 1 and
+// its id, address and kind, or 0.
+enum { WEB_RES_CSS = 1, WEB_RES_IMAGE = 2, WEB_RES_SCRIPT = 3, WEB_RES_FETCH = 4 };
 int  web_next_request(web_doc_t *d, int *id, char *url, int size, int *kind);
-// A style sheet's text (NULL if it could not be fetched).
-void web_resource_css(web_doc_t *d, int id, const char *text, int len);
+// A style sheet's or script's text (NULL if it could not be fetched).
+void web_resource_text(web_doc_t *d, int id, const char *text, int len);
+// A script's request (WEB_RES_FETCH): its method ("GET"...), extra headers ("Name: value\r\n" each, or "")
+// and body (len 0: none). The strings stay valid until the answer is given.
+void web_request_info(web_doc_t *d, int id, const char **method, const char **headers, const char **body, int *len);
+// Its answer: the HTTP status (or a negative error), Content-Type, headers ("name: value\n" each), body.
+void web_resource_answer(web_doc_t *d, int id, int status, const char *type, const char *headers, const char *body, int len);
+// A gzip stream (what servers send with Content-Encoding: gzip) inflated: allocated, NUL-terminated, or NULL.
+char *web_gunzip(const void *data, int len, int *out_len);
 // An image: decode it (any thread) with web_image_decode, then give it to the document (its thread).
 // A NULL image means it could not be fetched or decoded. The document owns the image afterwards.
 web_image_t *web_image_decode(const void *data, int len);
@@ -82,6 +90,45 @@ int web_rect(web_doc_t *d, web_node_t *n, int *x, int *y, int *w, int *h);
 
 // The engine's own allocation counters (for the Tasks window and tests)
 int web_mem_used(void);
+
+// ---- Scripts (JavaScript, with QuickJS)
+// What the program does for the scripts. Set it before web_load; with scripts on, documents run theirs.
+typedef struct {
+    int scripts;                                    // 1: run the pages' scripts
+    uint32_t (*now_ms)(void);                       // a millisecond clock
+    void (*log)(const char *text);                  // console.log and script errors
+    // alert (kind 0), confirm (1: returns 1 for OK), prompt (2: buf holds the default, then the answer; 1 for OK)
+    int  (*dialog)(int kind, const char *text, char *buf, int size);
+    const char *storage_dir;                        // where localStorage keeps its files, or NULL
+    // Run fn(arg) on a bigger stack than the caller's and wait for it (0 if done), or NULL. Everything
+    // the scripts do runs through it; the engine reads and writes its files outside of it.
+    int  (*on_stack)(void (*fn)(void *arg), void *arg);
+    int  stack_size;                                // bytes of stack the scripts may use there (0: 20 KB)
+} web_host_t;
+void web_set_host(const web_host_t *h);
+int  web_scripts_on(void);
+// Run what is due: scripts whose files are in, timers, promise jobs. Returns the milliseconds until it
+// wants to run again (-1: only when something happens).
+int  web_run(web_doc_t *d);
+// Run a javascript: link's code.
+void web_eval(web_doc_t *d, const char *code);
+// 1 if scripts changed the page since the last call: lay it out and paint it again.
+int  web_changed(web_doc_t *d);
+// The part of the page in view (scripts ask for it: window.innerWidth, scrollY...).
+void web_set_view(web_doc_t *d, int scroll_x, int scroll_y);
+// Where a script wants the view scrolled to (scrollTo, scrollIntoView): 1 and the position, once.
+int  web_scroll_request(web_doc_t *d, int *x, int *y);
+// A page a script wants loaded (location.href = ..., a form it sent): 1 and its address, once. For a
+// POST, *body is the form (allocated: free it) and *body_len its length; else *body is NULL.
+int  web_navigation(web_doc_t *d, char *url, int size, char **body, int *body_len);
+// The user's actions, as events for the scripts. Each returns 1 if a script cancelled what the browser
+// would do next (follow the link, send the form...).
+int  web_click(web_doc_t *d, web_node_t *n);                 // mousedown, mouseup, click on n
+int  web_submit_event(web_doc_t *d, web_node_t *ctl);        // the submit event of ctl's form
+void web_input_event(web_doc_t *d, web_node_t *ctl);         // input and change: the user changed a control's value
+int  web_key_event(web_doc_t *d, int down, const char *key, int code, int mods);   // keydown/keyup on the focus
+// The scripts' memory, in bytes (0 if none run)
+int  web_js_mem(web_doc_t *d);
 
 #ifdef __cplusplus
 }

@@ -24,6 +24,21 @@ TrueType fonts) and `stb_image.h` v2.34 (decodes the browser's PNG, JPEG, GIF an
 - Licence: **public domain** (or MIT, at your choice; the text is at the end of each file).
 - Built into the P4's `Browser.elf` by the page engine in `apps/web/` (`font.c` and `image.c`).
 
+## QuickJS
+
+`third_party/quickjs/` is the JavaScript engine of [bellard/quickjs](https://github.com/bellard/quickjs),
+release 2026-06-04 (`VERSION`): the engine and what it needs (`quickjs.c`, `libregexp.c`,
+`libunicode.c`, `cutils.c`, `dtoa.c` and their headers), without the command-line tools, `quickjs-libc`,
+the tests and the documentation.
+
+- Licence: **MIT** (`quickjs/LICENSE`).
+- Built into the P4's `Browser.elf` (by `tools/build_apps.sh`, with `-Os`), where `apps/web/js.c` runs
+  the pages' scripts with it.
+- Three changes, each under `BEVEL_OS`, for the OS's C library (newlib): no `Atomics` (no
+  `CONFIG_ATOMICS`), the time zone offset taken as on Windows (newlib's `struct tm` has no
+  `tm_gmtoff`), and `js_def_malloc_usable_size` returning 0 (newlib has no `malloc_usable_size`;
+  `js.c` gives QuickJS its own allocator anyway).
+
 ## Noto fonts
 
 `disk/System/Fonts/Sans.ttf`, `Sans-Bold.ttf` and `Mono.ttf` are Noto Sans, Noto Sans Bold and

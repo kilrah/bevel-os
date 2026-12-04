@@ -51,6 +51,7 @@
 #include "esp_timer.h"
 #include <math.h>
 #include <time.h>
+#include <sys/time.h>
 #include "../apps/bevel.h"
 
 #define MAX_APPS 4
@@ -69,7 +70,13 @@ typedef struct {
     void (*wfn)(void *);
     void *warg;
     volatile bool worker_done;  // its function returned: it waits, suspended, to be deleted with the app
-    TaskHandle_t crash_task;    // which of the two faulted
+    TaskHandle_t big;           // big_stack_call's task (its stack in PSRAM), or NULL; the caller waits while it runs
+    int big_size;
+    SemaphoreHandle_t big_go, big_done;
+    void (*bfn)(void *);
+    void *barg;
+    volatile bool big_exit;     // exit() was called on it: the main task, still waiting, is ended with the app
+    TaskHandle_t crash_task;    // which of the tasks faulted
     bool single;                // later runs hand their file to this one (single_instance)
     char *arg;                  // what it was started with, or NULL
     pend_t *pending;            // files handed over, oldest first
@@ -110,7 +117,8 @@ static app_t *cur_app(void)
 {
     TaskHandle_t t = xTaskGetCurrentTaskHandle();
     for (int i = 0; i < MAX_APPS; i++)
-        if (s_apps[i].used && (s_apps[i].task == t || (s_apps[i].worker && s_apps[i].worker == t))) return &s_apps[i];
+        if (s_apps[i].used && (s_apps[i].task == t || (s_apps[i].worker && s_apps[i].worker == t) ||
+                               (s_apps[i].big && s_apps[i].big == t))) return &s_apps[i];
     return NULL;
 }
 
@@ -586,6 +594,63 @@ static int api_thread_start(void (*fn)(void *), void *arg, int stack_bytes)
     return r;
 }
 
+// big_stack_call: a task that waits for work, with its stack in PSRAM (internal RAM has no room for a big
+// one). It counts as the main task (in_api): the main task waits while it runs.
+static void big_task(void *arg)
+{
+    app_t *a = arg;
+    for (;;) {
+        xSemaphoreTake(a->big_go, portMAX_DELAY);
+        a->bfn(a->barg);
+        xSemaphoreGive(a->big_done);
+    }
+}
+
+static int api_big_stack_call(void (*fn)(void *), void *arg, int stack_bytes)
+{
+    app_t *a = cur_app();
+    if (!a || !fn) return -1;
+    if (a->big && xTaskGetCurrentTaskHandle() == a->big) { fn(arg); return 0; }
+    stack_bytes = stack_bytes < 16384 ? 16384 : stack_bytes > 1048576 ? 1048576 : stack_bytes;
+    if (a->big && a->big_size < stack_bytes) { vTaskDeleteWithCaps(a->big); a->big = NULL; }
+    if (!a->big_go) {
+        a->big_go = xSemaphoreCreateBinary();
+        a->big_done = xSemaphoreCreateBinary();
+        if (!a->big_go || !a->big_done) return -1;
+    }
+    if (!a->big) {
+        // on the caller's core and at its priority: it only ever runs while the caller waits
+        TaskHandle_t t;
+        if (xTaskCreatePinnedToCoreWithCaps(big_task, a->name, stack_bytes, a, uxTaskPriorityGet(NULL), &t, xPortGetCoreID(),
+                                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) return -1;
+        a->big = t;
+        a->big_size = stack_bytes;
+    }
+    a->bfn = fn;
+    a->barg = arg;
+    xSemaphoreGive(a->big_go);
+    xSemaphoreTake(a->big_done, portMAX_DELAY);
+    return 0;
+}
+
+// on the GUI task, with the app's other tasks gone or suspended
+static void big_end(app_t *a)
+{
+    if (a->big) {
+        for (int tries = 0; tries < 200; tries++) {     // not while it holds a lock in the OS
+            vTaskSuspend(a->big);
+            if (!a->in_api) break;
+            vTaskResume(a->big);
+            vTaskDelay(pdMS_TO_TICKS(5));
+        }
+        vTaskDeleteWithCaps(a->big);
+        a->big = NULL;
+    }
+    if (a->big_go) { vSemaphoreDelete(a->big_go); a->big_go = NULL; }
+    if (a->big_done) { vSemaphoreDelete(a->big_done); a->big_done = NULL; }
+    a->big_exit = false;
+}
+
 static int api_thread_running(void)
 {
     app_t *a = cur_app();
@@ -790,6 +855,11 @@ static void app_exit(int code)
         a->worker_done = true;          // exit() in the second thread ends that thread only
         for (;;) vTaskSuspend(NULL);
     }
+    if (a && a->big && xTaskGetCurrentTaskHandle() == a->big) {
+        a->big_exit = true;             // the program ends; its main task waits for this one
+        ev_call(gui_app_exited, a);
+        for (;;) vTaskSuspend(NULL);
+    }
     if (a) ev_call(gui_app_exited, a);
     vTaskDelete(NULL);
     for (;;) { }
@@ -826,7 +896,7 @@ static int app_vfprintf(FILE *f, const char *fmt, va_list ap)
 #else
 #define LIBGCC_TARGET(X) X(__bswapsi2)
 #endif
-#define LIBGCC_LIST(X) LIBGCC_TARGET(X) X(__divdi3) X(__udivdi3) X(__moddi3) X(__umoddi3) X(__muldi3) X(__ashldi3) X(__lshrdi3) X(__ashrdi3) X(__clzsi2) X(__ctzsi2) X(__adddf3) X(__subdf3) X(__muldf3) X(__divdf3) X(__extendsfdf2) X(__truncdfsf2) X(__fixdfsi) X(__fixunsdfsi) X(__floatsidf) X(__floatunsidf) X(__floatdidf) X(__fixdfdi) X(__eqdf2) X(__nedf2) X(__ltdf2) X(__ledf2) X(__gtdf2) X(__gedf2) X(__unorddf2)
+#define LIBGCC_LIST(X) LIBGCC_TARGET(X) X(__divdi3) X(__udivdi3) X(__moddi3) X(__umoddi3) X(__muldi3) X(__ashldi3) X(__lshrdi3) X(__ashrdi3) X(__clzsi2) X(__clzdi2) X(__ctzsi2) X(__adddf3) X(__subdf3) X(__muldf3) X(__divdf3) X(__extendsfdf2) X(__truncdfsf2) X(__fixdfsi) X(__fixunsdfsi) X(__floatsidf) X(__floatunsidf) X(__floatdidf) X(__fixdfdi) X(__eqdf2) X(__nedf2) X(__ltdf2) X(__ledf2) X(__gtdf2) X(__gedf2) X(__unorddf2)
 #define X(n) extern void n(void);
 LIBGCC_LIST(X)
 #undef X
@@ -849,6 +919,12 @@ static const struct { const char *name; void *fn; } s_overrides[] = {
     {"heap_caps_get_free_size", heap_caps_get_free_size}, {"heap_caps_get_largest_free_block", heap_caps_get_largest_free_block},
     {"heap_caps_get_total_size", heap_caps_get_total_size},
     {"__errno", __errno}, {"__getreent", __getreent}, {"_ctype_", (void *)_ctype_},
+    // version 7: the maths and time the browser's JavaScript engine (QuickJS) needs
+    {"sin", sin}, {"cos", cos}, {"tan", tan}, {"asin", asin}, {"acos", acos}, {"atan", atan}, {"atan2", atan2},
+    {"sinh", sinh}, {"cosh", cosh}, {"tanh", tanh}, {"asinh", asinh}, {"acosh", acosh}, {"atanh", atanh},
+    {"exp", exp}, {"expm1", expm1}, {"log", log}, {"log10", log10}, {"log1p", log1p}, {"log2", log2}, {"pow", pow},
+    {"cbrt", cbrt}, {"hypot", hypot}, {"fabs", fabs}, {"floor", floor}, {"ceil", ceil}, {"trunc", trunc}, {"fmod", fmod},
+    {"lrint", lrint}, {"gettimeofday", gettimeofday}, {"gmtime", gmtime}, {"localtime", localtime},
 #define X(n) {#n, n},
     LIBGCC_LIST(X)
 #undef X
@@ -1118,6 +1194,7 @@ static const bevel_api_t s_api = {
     api_relaunch,
     api_win_style, api_canvas_resize, api_win_menu, api_menu_state, api_input_box, api_clip_set, api_clip_get,
     api_run, api_busy, api_fetch, net_error_text,
+    api_big_stack_call,
 };
 
 // ---------------------------------------------------------------- lifecycle
@@ -1145,6 +1222,7 @@ static void task_end(TaskHandle_t t, volatile int *in_api)
 static void app_release(app_t *a)
 {
     if (a->worker) { task_end(a->worker, &a->w_in_api); a->worker = NULL; }
+    big_end(a);
     audio_stop_owner(a);
     while (a->busy > 0) { a->busy--; wm_busy(false); }
     periph_release_owner(a);
@@ -1178,6 +1256,7 @@ static void gui_app_exited(void *arg)
     app_t *a = arg;
     if (!a->used) return;
     vTaskDelay(pdMS_TO_TICKS(20)); // let the task finish deleting itself
+    if (a->big_exit) task_end(a->task, &a->in_api);    // exit() on the big stack: the main task still waits
     bool again = a->relaunch && !a->crashed;
     char path[300], *start_arg = again && a->arg ? strdup(a->arg) : NULL;
     strlcpy(path, a->path, sizeof(path));
@@ -1216,7 +1295,11 @@ static void gui_app_crashed(void *arg)
     snprintf(msg, sizeof(msg), "%s has stopped because of %s (at 0x%08x, address 0x%08x).\n\nIt was closed. Everything else keeps running.",
              name, why, (unsigned)a->crash_pc, (unsigned)a->crash_addr);
     serial_printf("[app] %s crashed: cause %u pc %08x addr %08x\n", name, (unsigned)a->crash_cause, (unsigned)a->crash_pc, (unsigned)a->crash_addr);
-    vTaskDelete(a->crash_task);         // waiting in app_crash_landing
+    if (a->crash_task == a->big) {      // the main task waits for it
+        vTaskDeleteWithCaps(a->big);
+        a->big = NULL;
+        task_end(a->task, &a->in_api);
+    } else vTaskDelete(a->crash_task);  // waiting in app_crash_landing
     if (a->crash_task == a->worker) { a->worker = NULL; task_end(a->task, &a->in_api); }
     app_release(a);                     // ends the worker if it was the main task that faulted
     msgbox(NULL, "Program error", msg, MB_ERROR, MB_OK);
@@ -1367,10 +1450,10 @@ void app_stack_report(void)
     for (int i = 0; i < MAX_APPS; i++) {
         app_t *a = &s_apps[i];
         if (!a->used || !a->task) continue;
-        for (int k = 0; k < 2; k++) {
-            TaskHandle_t t = k ? a->worker : a->task;
+        for (int k = 0; k < 3; k++) {
+            TaskHandle_t t = k == 2 ? a->big : k ? a->worker : a->task;
             if (!t) continue;
-            serial_printf("app %s%s: core %d, %u ms of CPU, %u bytes of stack never used\n", a->name, k ? " worker" : "",
+            serial_printf("app %s%s: core %d, %u ms of CPU, %u bytes of stack never used\n", a->name, k == 2 ? " big stack" : k ? " worker" : "",
                           (int)xTaskGetCoreID(t), (unsigned)(sysstats_task_runtime(t) / 1000),
                           (unsigned)uxTaskGetStackHighWaterMark(t));
         }
@@ -1384,7 +1467,7 @@ int os_task_cpu(int task_id)
     app_t *a = app_by_id(task_id);
     if (!a) return -1;
     uint64_t now = sysstats_now_us();
-    uint64_t rt = sysstats_task_runtime(a->task) + sysstats_task_runtime(a->worker);
+    uint64_t rt = sysstats_task_runtime(a->task) + sysstats_task_runtime(a->worker) + sysstats_task_runtime(a->big);
     if (a->cpu_at && now - a->cpu_at >= 200000) {
         int pct = (int)((rt - a->cpu_rt) * 100 / ((now - a->cpu_at) * SYSSTATS_CORES));
         a->cpu_pct = pct < 0 ? 0 : pct > 100 ? 100 : pct;

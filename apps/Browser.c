@@ -1,9 +1,9 @@
 // Browser: a small early-90s style web browser, as a program. HTTP and HTTPS.
 //
 // On the P4 the page engine (apps/web, built in with WEB_ENGINE) draws the page in true colour: style
-// sheets, fonts, pictures and forms, no scripts yet. On the S3, or when the engine's fonts are missing
-// from the drive, the page is shown as text: headings, lists, links, preformatted text, rules and
-// simple search forms.
+// sheets, fonts, pictures and forms, and runs the page's scripts (QuickJS). On the S3, or when the
+// engine's fonts are missing from the drive, the page is shown as text: headings, lists, links,
+// preformatted text, rules and simple search forms.
 //
 // The window's frame is drawn on the ordinary canvas: a toolbar (Back, Forward, Reload/Stop, Home and
 // the address), the page with its scroll bar, and a status line. The engine's page goes on the
@@ -69,6 +69,7 @@ static void show_link(void);
 #include "web.h"
 static int engine;                      // the page engine draws the page (its fonts are on the drive)
 static web_doc_t *doc;
+static web_host_t s_web_host;           // what the engine's scripts get from the program
 static void eng_open(const char *s, int len, int is_plain, const char *ctype);
 static void eng_layout(void);
 static void eng_draw(void);
@@ -940,6 +941,36 @@ static const char s_home[] =
     "<li><b>F5</b>: reload. <b>Esc</b>: stop loading</li></ul>"
     "<hr><p>Network: open <b>Network</b> in the Bevel menu to join a Wi-Fi network.</p>";
 
+#if WEB_ENGINE
+// Some servers (WLED's) send their pages gzip-compressed whatever the request asked for: inflated here.
+// (malloc and os->alloc are the same heap, so the new body is freed like the old one.)
+static int header_has(const char *headers, const char *name, const char *value)
+{
+    int nl = strlen(name);
+    for (const char *h = headers; h && *h;) {
+        if (!strncasecmp(h, name, nl) && h[nl] == ':') {
+            const char *v = h + nl + 1;
+            while (*v == ' ') v++;
+            return !strncasecmp(v, value, strlen(value));
+        }
+        h = strchr(h, '\n');
+        if (h) h++;
+    }
+    return 0;
+}
+
+static void gunzip_result(bv_fetch_result_t *r)
+{
+    if (!r->body || r->len < 18 || !header_has(r->headers, "content-encoding", "gzip")) return;
+    int n = 0;
+    char *z = web_gunzip(r->body, r->len, &n);
+    if (!z) return;
+    os->free(r->body);
+    r->body = z;
+    r->len = n;
+}
+#endif
+
 // one job at a time: the window posts an address, the thread posts the answer
 static volatile int job_gen;            // the load the window wants; a newer one abandons the older
 static volatile int job_pending;
@@ -991,6 +1022,9 @@ static void loader(void *arg)
             if (r.status != BV_NET_OFFLINE || tries >= 40 || cancel || job_gen != gen) break;
             os->sleep_ms(200);
         }
+#if WEB_ENGINE
+        gunzip_result(&r);
+#endif
         res = r;
         __sync_synchronize();
         done_gen = gen;
@@ -1191,8 +1225,10 @@ static void reload(void) { if (loading) stop(); else { char u[URL_MAX]; scpy(u, 
 // time between pages and decodes the pictures, the window hands the answers to the engine. Each is
 // tagged with the page it is for; the answers for a page that was left are thrown away.
 #define RQ_N 32
-typedef struct { int id, kind, gen; char url[URL_MAX]; } rq_t;
-typedef struct { int id, kind, gen, os_mem; char *data; int len; web_image_t *img; } rr_t;
+// a script's request (WEB_RES_FETCH) has its method, headers and body (allocated, freed by the loader)
+typedef struct { int id, kind, gen; char url[URL_MAX]; char method[12]; char *headers, *body; int body_len; } rq_t;
+// the answer: its text or picture, and for a script's request the status, type and headers
+typedef struct { int id, kind, gen, status; char *data; int len; web_image_t *img; char *headers; char type[96]; } rr_t;
 static rq_t rq[RQ_N];
 static volatile unsigned rq_in, rq_out;     // the window adds requests, the loader takes them
 static rr_t rr[RQ_N];
@@ -1217,28 +1253,40 @@ static int eng_loader_step(void)
     if (rq_out == rq_in || rr_in - rr_out >= RQ_N) return 0;
     __sync_synchronize();
     rq_t q = rq[rq_out % RQ_N];
-    rr_t a = {q.id, q.kind, q.gen, 0, NULL, 0, NULL};
+    rr_t a = {q.id, q.kind, q.gen, 0, NULL, 0, NULL, NULL, ""};
     rcancel = 0;
     __sync_synchronize();
     if (q.gen == res_gen) {
         char *body = NULL;
-        int len = 0, os_mem = 0;
-        if (!strncmp(q.url, "file://", 7)) body = read_file(q.url + 7, &len);
+        int len = 0;
+        if (!strncmp(q.url, "file://", 7)) { body = read_file(q.url + 7, &len); a.status = body ? 200 : 404; }
         else {
             bv_fetch_t f = {.url = q.url, .max_bytes = q.kind == WEB_RES_CSS ? 1024 * 1024 : 4 * 1024 * 1024, .cancel = &rcancel};
+            if (q.kind == WEB_RES_FETCH) {
+                f.method = q.method;
+                f.headers = q.headers && *q.headers ? q.headers : NULL;
+                f.body = q.body;
+                f.body_len = q.body_len;
+            }
             bv_fetch_result_t r;
             os->fetch(&f, &r);
-            os->free(r.headers);
-            if (r.status >= 200 && r.status < 300 && r.body) { body = r.body; len = r.len; os_mem = 1; }
+            gunzip_result(&r);
+            a.status = r.status;
+            scpy(a.type, r.type, sizeof(a.type));
+            // a script sees every answer (404 too); a style sheet or picture only a good one
+            if (r.body && (q.kind == WEB_RES_FETCH || (r.status >= 200 && r.status < 300))) { body = r.body; len = r.len; }
             else os->free(r.body);
+            if (q.kind == WEB_RES_FETCH) a.headers = r.headers; else os->free(r.headers);
         }
         if (body && q.kind == WEB_RES_IMAGE) {
             if (q.gen == res_gen) a.img = web_image_decode(body, len);
-            if (os_mem) os->free(body); else free(body);
+            free(body);
         } else {
-            a.data = body; a.len = len; a.os_mem = os_mem;
+            a.data = body; a.len = len;
         }
     }
+    free(q.headers);
+    free(q.body);
     rr[rr_in % RQ_N] = a;
     __sync_synchronize();
     rr_in++;
@@ -1323,11 +1371,13 @@ static void eng_pump(void)
         rr_out++;
         if (doc && a.gen == res_gen) {
             res_waiting--;
-            if (a.kind == WEB_RES_CSS) web_resource_css(doc, a.id, a.data, a.len);
-            else { web_resource_image(doc, a.id, a.img); a.img = NULL; }
-            relayout = 1;
+            if (a.kind == WEB_RES_FETCH) web_resource_answer(doc, a.id, a.status, a.type, a.headers, a.data, a.len);
+            else if (a.kind == WEB_RES_IMAGE) { web_resource_image(doc, a.id, a.img); a.img = NULL; }
+            else web_resource_text(doc, a.id, a.data, a.len);
+            if (a.kind != WEB_RES_FETCH) relayout = 1;
         }
-        if (a.data) { if (a.os_mem) os->free(a.data); else free(a.data); }
+        free(a.data);
+        free(a.headers);
         if (a.img) web_image_free(a.img);
     }
     while (doc && rq_in - rq_out < RQ_N) {
@@ -1341,13 +1391,24 @@ static void eng_pump(void)
             continue;
         }
         if (strncmp(u, "http://", 7) && strncmp(u, "https://", 8) && strncmp(u, "file://", 7)) {
-            if (kind == WEB_RES_CSS) web_resource_css(doc, id, NULL, 0);
-            else web_resource_image(doc, id, NULL);
+            if (kind == WEB_RES_FETCH) web_resource_answer(doc, id, BV_NET_UNREACHABLE, "", "", NULL, 0);
+            else if (kind == WEB_RES_IMAGE) web_resource_image(doc, id, NULL);
+            else web_resource_text(doc, id, NULL, 0);
             continue;
         }
         rq_t *q = &rq[rq_in % RQ_N];
         q->id = id; q->kind = kind; q->gen = res_gen;
+        q->headers = q->body = NULL;
+        q->body_len = 0;
         scpy(q->url, u, sizeof(q->url));
+        if (kind == WEB_RES_FETCH) {
+            const char *m, *h, *b;
+            int bl;
+            web_request_info(doc, id, &m, &h, &b, &bl);
+            scpy(q->method, m, sizeof(q->method));
+            q->headers = sdup(h);
+            if (bl > 0 && (q->body = malloc(bl)) != NULL) { memcpy(q->body, b, bl); q->body_len = bl; }
+        }
         __sync_synchronize();
         rq_in++;
         res_waiting++;
@@ -1378,6 +1439,65 @@ static void eng_pump(void)
         go(u, 0);
     }
 }
+
+static void go_post(const char *u, const char *body, int len);
+
+// What the page's scripts did: a page to load, a place to scroll to, a page that changed. In the window's
+// loop after its events, and after web_run.
+static void eng_after_scripts(void)
+{
+    if (!doc) return;
+    char u[URL_MAX], *body;
+    int blen;
+    if (web_navigation(doc, u, sizeof(u), &body, &blen)) {
+        if (body) { go_post(u, body, blen); free(body); }
+        else go(u, 1);
+        return;
+    }
+    if (web_changed(doc)) {
+        eng_layout();
+        page_ver++;
+        dirty = 1;
+        const char *t = web_title(doc);
+        if (t && strcmp(t, title)) {
+            scpy(title, t, sizeof(title));
+            char wt[140];
+            snprintf(wt, sizeof(wt), "%s - Browser", title[0] ? title : url);
+            os->win_title(wt);
+        }
+    }
+    int x, y;
+    if (web_scroll_request(doc, &x, &y)) {
+        eng_layout();
+        scroll_x = x; scroll = y; frag_hold = 0;
+        clamp_scroll();
+        dirty = 1;
+    }
+}
+
+// the scripts' turn: returns the milliseconds until they want another (-1: none)
+static int eng_scripts(void)
+{
+    if (!doc) return -1;
+    web_set_view(doc, scroll_x, scroll);
+    int next = web_run(doc);
+    eng_after_scripts();
+    return next;
+}
+
+static int dialog(int kind, const char *text, char *buf, int size)
+{
+    if (kind == 0) { os->msgbox("Message from the page", text, BV_MB_OK); return 1; }
+    if (kind == 1) return os->msgbox("Question from the page", text, BV_MB_YESNO) == BV_ID_YES;
+    return os->input_box("Question from the page", text, buf, size);
+}
+
+static void js_log(const char *s) { os->log(s); }
+
+// The scripts run on a big stack of their own (QuickJS recurses deeply; the window's thread has 32 KB),
+// in PSRAM: what they call must not use files, which the engine knows (see web_host_t.on_stack)
+#define SCRIPT_STACK (512 * 1024)
+static int js_on_stack(void (*fn)(void *), void *arg) { return os->big_stack_call(fn, arg, SCRIPT_STACK); }
 
 // The page goes on the true-colour layer, which shows through the canvas wherever the canvas holds the
 // layer's key: a byte the RGB222 palette cannot make, which the whole canvas is set to when the layer is
@@ -1426,7 +1546,9 @@ static void eng_describe(web_node_t *n)
     case WEB_CTL_CHECK: case WEB_CTL_RADIO: set_status("A choice: click it (or Enter) to change it"); return;
     case WEB_CTL_SELECT: set_status("A list: click it (or Enter) for its next choice"); return;
     case WEB_CTL_SUBMIT: set_status("Sends the form"); return;
-    case WEB_CTL_BUTTON: case WEB_CTL_RESET: set_status("This button needs scripts, which the browser does not run yet"); return;
+    case WEB_CTL_BUTTON: case WEB_CTL_RESET:
+        set_status(web_scripts_on() ? "A button" : "This button needs scripts, which are turned off");
+        return;
     }
     char u[URL_MAX];
     if (n && web_link(doc, n, u, sizeof(u))) set_status(u);
@@ -1454,6 +1576,7 @@ static void eng_submit(web_node_t *ctl)
 {
     char u[URL_MAX], *body = NULL;
     int len = 0;
+    if (web_submit_event(doc, ctl)) return;        // a script took care of it
     int m = web_form_submit(doc, ctl, u, sizeof(u), &body, &len);
     if (m == WEB_POST) go_post(u, body ? body : "", len);
     else if (m == WEB_GET) go(u, 1);
@@ -1461,12 +1584,46 @@ static void eng_submit(web_node_t *ctl)
 }
 
 // a click on an element, or Enter on the one with the focus
+// the key's name for scripts (KeyboardEvent.key)
+static const char *key_name(const bv_event_t *e, char *one)
+{
+    switch (e->key) {
+    case BV_K_ENTER: case BV_K_KP_ENTER: return "Enter";
+    case BV_K_ESC: return "Escape";
+    case BV_K_TAB: return "Tab";
+    case BV_K_BACKSPACE: return "Backspace";
+    case BV_K_DELETE: return "Delete";
+    case BV_K_UP: return "ArrowUp";
+    case BV_K_DOWN: return "ArrowDown";
+    case BV_K_LEFT: return "ArrowLeft";
+    case BV_K_RIGHT: return "ArrowRight";
+    case BV_K_HOME: return "Home";
+    case BV_K_END: return "End";
+    case BV_K_PGUP: return "PageUp";
+    case BV_K_PGDN: return "PageDown";
+    case BV_K_F5: return "F5";
+    }
+    one[0] = e->ch >= 32 ? e->ch : 0;
+    one[1] = 0;
+    return one[0] ? one : "Unidentified";
+}
+
+static int eng_key_event(const bv_event_t *e, int down)
+{
+    char one[2];
+    int mods = (e->mods & BV_MOD_CTRL ? 1 : 0) | (e->mods & BV_MOD_SHIFT ? 2 : 0) | (e->mods & BV_MOD_ALT ? 4 : 0);
+    return doc ? web_key_event(doc, down, key_name(e, one), e->key, mods) : 0;
+}
+
 static void eng_activate(web_node_t *n)
 {
     if (!doc || !n) return;
     web_node_t *ctl;
     int k = web_control(doc, n, &ctl);
     if (k != WEB_CTL_NONE) { web_set_focus(doc, ctl); dirty = 1; }
+    // the page's scripts see the click first: 1 they cancelled it, 2 they had a checkbox or radio button change
+    int sc = web_click(doc, n);
+    if (sc == 1) return;
     switch (k) {
     case WEB_CTL_TEXT: case WEB_CTL_PASSWORD: case WEB_CTL_TEXTAREA: {
         char buf[URL_MAX];
@@ -1477,20 +1634,45 @@ static void eng_activate(web_node_t *n)
         web_control_set(doc, ctl, buf);
         page_ver++;
         dirty = 1;
-        // a form with one line to type in is sent when it is typed, as Enter does
-        if (k != WEB_CTL_TEXTAREA && web_form_fields(doc, ctl) == 1) eng_submit(ctl);
+        // for the scripts: the text went in, then Enter (which is what OK stands for)
+        web_input_event(doc, ctl);
+        if (k != WEB_CTL_TEXTAREA) {
+            bv_event_t enter = {.type = BV_KEY_DOWN, .key = BV_K_ENTER};
+            int stopped = eng_key_event(&enter, 1);
+            eng_key_event(&enter, 0);
+            // a form with one line to type in is sent when it is typed, as Enter does
+            if (!stopped && web_form_fields(doc, ctl) == 1) eng_submit(ctl);
+        }
         return;
     }
     case WEB_CTL_CHECK: case WEB_CTL_RADIO: case WEB_CTL_SELECT:
-        web_control_click(doc, ctl);
+        if (sc != 2) {
+            web_control_click(doc, ctl);
+            if (k == WEB_CTL_SELECT) web_input_event(doc, ctl);
+        }
         page_ver++;
         return;
     case WEB_CTL_SUBMIT: eng_submit(ctl); return;
-    case WEB_CTL_BUTTON: case WEB_CTL_RESET: eng_describe(n); return;
+    case WEB_CTL_BUTTON: case WEB_CTL_RESET: if (!web_scripts_on()) eng_describe(n); return;
     }
     char u[URL_MAX];
     if (!web_link(doc, n, u, sizeof(u))) return;
-    if (!strncasecmp(u, "javascript:", 11)) { set_status("This link needs scripts, which the browser does not run yet"); return; }
+    if (!strncasecmp(u, "javascript:", 11)) {
+        if (!web_scripts_on()) { set_status("This link needs scripts, which are turned off"); return; }
+        // its code, %-decoded
+        char code[URL_MAX];
+        int o = 0;
+        for (const char *c = u + 11; *c && o < (int)sizeof(code) - 1; c++) {
+            if (c[0] == '%' && isxdigit((unsigned char)c[1]) && isxdigit((unsigned char)c[2])) {
+                char hx[3] = {c[1], c[2], 0};
+                code[o++] = (char)strtol(hx, NULL, 16);
+                c += 2;
+            } else code[o++] = *c;
+        }
+        code[o] = 0;
+        web_eval(doc, code);
+        return;
+    }
     if (!strncasecmp(u, "mailto:", 7)) { set_status("The browser cannot send e-mail"); return; }
     // another part of this page: no need to load it again
     const char *h = strchr(u, '#'), *uh = strchr(url, '#');
@@ -1534,11 +1716,15 @@ static int eng_key(const bv_event_t *e)
 
 // ================================================================ input
 
-enum { BC_OPEN = 1, BC_HOME, BC_RELOAD, BC_STOP, BC_NETWORK = 7, BC_SOURCE, BC_CLOSE, BC_BACK, BC_FWD, BC_BM = 100 };
+enum { BC_OPEN = 1, BC_HOME, BC_RELOAD, BC_STOP, BC_NETWORK = 7, BC_SOURCE, BC_CLOSE, BC_BACK, BC_FWD, BC_SCRIPTS = 12, BC_BM = 100 };
 static const char *const s_bm_urls[] = {"http://frogfind.com/", "https://text.npr.org/", "https://lite.cnn.com/", "http://wttr.in/?0AT",
     "https://en.m.wikipedia.org/wiki/Special:Random", "http://info.cern.ch/hypertext/WWW/TheProject.html"};
 static const char s_menu[] =
-    "&File\n|1|&Open address...\tCtrl+L\n|3|&Reload\tF5\n|4|&Stop\tEsc\n|-\n|8|&View page source\n|7|&Network...\n|-\n|9|&Close\tAlt+F4\n"
+    "&File\n|1|&Open address...\tCtrl+L\n|3|&Reload\tF5\n|4|&Stop\tEsc\n|-\n|8|&View page source\n"
+#if WEB_ENGINE
+    "|12|Run &scripts\n"
+#endif
+    "|7|&Network...\n|-\n|9|&Close\tAlt+F4\n"
     "&Go\n|10|&Back\tAlt+Left\n|11|&Forward\tAlt+Right\n|2|&Home\tAlt+Home\n"
     "&Bookmarks\n|100|&FrogFind search\n|101|&NPR text news\n|102|&CNN Lite\n|103|&Weather (wttr.in)\n|104|Wikipedia: &random article\n"
     "|105|The f&irst web page\n";
@@ -1556,6 +1742,15 @@ static void command(int cmd)
     case BC_STOP: stop(); break;
     case BC_NETWORK: os->run("Network", NULL); break;
     case BC_CLOSE: quit = 1; break;
+#if WEB_ENGINE
+    case BC_SCRIPTS:
+        if (!engine) break;
+        s_web_host.scripts = !s_web_host.scripts;
+        web_set_host(&s_web_host);
+        os->menu_state(BC_SCRIPTS, s_web_host.scripts ? BV_MI_CHECKED : 0);
+        reload();
+        break;
+#endif
     case BC_SOURCE:
         if (src) {
             FILE *f = fopen("/disk/Documents/page-source.txt", "wb");
@@ -1620,6 +1815,7 @@ static void key(const bv_event_t *e)
     if (focus == F_URL) { field_key(e); return; }
     if (ctrl || alt) return;
 #if WEB_ENGINE
+    if (engine && eng_key_event(e, 1)) return;     // a script took the key
     if (engine && eng_key(e)) return;
 #endif
     int page = view_h() - 30;
@@ -1645,6 +1841,14 @@ static void key(const bv_event_t *e)
     }
     case BV_K_ENTER: case BV_K_KP_ENTER: follow(focus_link); break;
     }
+}
+
+static void key_up(const bv_event_t *e)
+{
+#if WEB_ENGINE
+    if (engine && focus == F_VIEW && !(e->mods & (BV_MOD_CTRL | BV_MOD_ALT))) eng_key_event(e, 0);
+#endif
+    (void)e;
 }
 
 // the pointer: buttons, the address, the scroll bar, links; dragging the page scrolls it (for touch)
@@ -1761,10 +1965,17 @@ static void resized(int w, int h)
 int app_main(const bevel_api_t *api, const char *arg)
 {
     os = api;
+#if WEB_ENGINE
+    if (os->version < 7) {      // the page's scripts: big_stack_call, and the C library's maths
+        os->msgbox("Browser", "This program needs a newer Bevel OS (program interface version 7).", BV_MB_OK);
+        return 1;
+    }
+#else
     if (os->version < 6) {
         os->msgbox("Browser", "This program needs a newer Bevel OS (program interface version 6).", BV_MB_OK);
         return 1;
     }
+#endif
     W = 600; H = 400;
     os->win_style(BV_WIN_RESIZABLE, 360, 160);
     os->win_menu(s_menu);
@@ -1774,23 +1985,37 @@ int app_main(const bevel_api_t *api, const char *arg)
     // the page engine needs its fonts; without them the page is shown as text
     engine = web_init("/disk/System/Fonts") == 0;
     if (!engine) os->log("[browser] no fonts in /disk/System/Fonts: text view\n");
+    // the page's scripts (localStorage keeps its files in /disk/System/Browser)
+    s_web_host.scripts = engine;
+    s_web_host.now_ms = os->ticks_ms;
+    s_web_host.log = js_log;
+    s_web_host.dialog = dialog;
+    s_web_host.storage_dir = "/disk/System/Browser";
+    s_web_host.on_stack = js_on_stack;
+    s_web_host.stack_size = SCRIPT_STACK - 128 * 1024;    // the rest for the engine's own calls (layout...)
+    web_set_host(&s_web_host);
+    os->menu_state(BC_SCRIPTS, engine ? BV_MI_CHECKED : BV_MI_DISABLED);
 #endif
     // the loader decodes pictures for the engine (PNG's inflate tables are on the stack)
     if (os->thread_start(loader, NULL, 32768)) { os->msgbox("Browser", "The browser could not start its loader.", BV_MB_OK); return 1; }
     // started with no address: the program's own path is the argument then
     go(arg && arg[0] && !ext_is(arg, "elf") ? arg : "about:home", 1);
     uint32_t last_tick = 0;
+    int js_next = -1;           // when the page's scripts want their next turn (ms), -1: not by themselves
     while (!quit) {
         bv_event_t ev;
         int busy = loading;
 #if WEB_ENGINE
         if (engine) busy |= eng_busy();
 #endif
-        if (os->event(&ev, busy ? 30 : 200)) {
+        int wait = busy ? 30 : 200;
+        if (js_next >= 0 && js_next < wait) wait = js_next;
+        if (os->event(&ev, wait)) {
             do {
                 switch (ev.type) {
                 case BV_CLOSE: quit = 1; break;
                 case BV_KEY_DOWN: key(&ev); break;
+                case BV_KEY_UP: key_up(&ev); break;
                 case BV_MOUSE_DOWN: if (ev.button & 1) mouse_down(ev.x, ev.y, ev.repeat); break;
                 case BV_MOUSE_MOVE: mouse_move(ev.x, ev.y, ev.button); break;
                 case BV_MOUSE_UP: mouse_up(ev.x, ev.y); break;
@@ -1806,7 +2031,7 @@ int app_main(const bevel_api_t *api, const char *arg)
         }
         if (done_gen) load_done();
 #if WEB_ENGINE
-        if (engine) eng_pump();
+        if (engine) { eng_pump(); js_next = eng_scripts(); }
 #endif
         if (loading && os->ticks_ms() - last_tick > 300) {
             last_tick = os->ticks_ms();
