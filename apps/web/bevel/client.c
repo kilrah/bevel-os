@@ -5,8 +5,13 @@
 
 static const web_lib_t *s_lib;
 
+// The engine lays pages out and paints them on the program's main task, which needs more than the 8 KB
+// a small program gets
+BV_STACK_SIZE(32768);
+
 int web_lib_open(const bevel_api_t *os)
 {
+    (void)*(volatile const int *)&bv_stack_size;    // keeps the section
     if (s_lib) return 0;
     const void *got = NULL;
     if (!os || os->version < 8 || os->lib_open(WEB_LIB_PATH, &got) || !got) return -1;

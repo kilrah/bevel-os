@@ -265,6 +265,12 @@ typedef struct bevel_api {
 } bevel_api_t;
 
 int app_main(const bevel_api_t *os, const char *arg);
+
+// The program's main stack is 8 KB (32 KB on the P4 for a file over 100 KB). A program that needs
+// another size (8 to 64 KB) puts it in a section .bv_stack, which the OS reads before starting it:
+//   BV_STACK_SIZE(32768);
+// and refers to bv_stack_size once (so the linker keeps it), e.g. (void)*(volatile const int *)&bv_stack_size.
+#define BV_STACK_SIZE(bytes) const int bv_stack_size __attribute__((section(".bv_stack"), used)) = (bytes)
 #ifdef __cplusplus
 }
 #endif

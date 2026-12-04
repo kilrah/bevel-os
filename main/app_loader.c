@@ -1459,6 +1459,26 @@ static bool hand_over(const char *path, const char *arg)
 
 void os_run_elf(const char *path) { os_run_elf_arg(path, NULL); }
 
+// The stack a program asks for (a section .bv_stack holding the size in bytes, see apps/bevel.h), or 0
+static int elf_stack_request(const uint8_t *img, int len)
+{
+    if (len < 52 || img[4] != 1) return 0;                          // ELF32 only
+    uint32_t shoff = img[32] | img[33] << 8 | img[34] << 16 | (uint32_t)img[35] << 24;
+    int shentsize = img[46] | img[47] << 8, shnum = img[48] | img[49] << 8, shstrndx = img[50] | img[51] << 8;
+    if (shentsize < 40 || shstrndx >= shnum || shoff + (uint64_t)shnum * shentsize > (uint64_t)len) return 0;
+    #define SH_U32(i, f) ({ const uint8_t *p_ = img + shoff + (i) * shentsize + (f); (uint32_t)(p_[0] | p_[1] << 8 | p_[2] << 16 | (uint32_t)p_[3] << 24); })
+    uint32_t stroff = SH_U32(shstrndx, 16), strsize = SH_U32(shstrndx, 20);
+    if (stroff + (uint64_t)strsize > (uint64_t)len) return 0;
+    for (int i = 0; i < shnum; i++) {
+        uint32_t name = SH_U32(i, 0), off = SH_U32(i, 16), size = SH_U32(i, 20);
+        if (name + 10 > strsize || memcmp(img + stroff + name, ".bv_stack", 10)) continue;
+        if (size < 4 || off + 4 > (uint32_t)len) return 0;
+        return img[off] | img[off + 1] << 8 | img[off + 2] << 16 | (int)img[off + 3] << 24;
+    }
+    #undef SH_U32
+    return 0;
+}
+
 void os_run_elf_arg(const char *path, const char *arg)
 {
     if (hand_over(path, arg)) return;
@@ -1477,6 +1497,11 @@ void os_run_elf_arg(const char *path, const char *arg)
         fclose(f);
     }
     const char *err = NULL;
+    // big programs (Doom) recurse deeply; the stack must be internal RAM because the drive is flash. A
+    // program can ask for its size (a small one whose library does the deep work, say)
+    int stack = img && len > 100000 ? BOARD_APP_BIG_STACK : 8192;
+    int want = img ? elf_stack_request((const uint8_t *)img, len) : 0;
+    if (want > 0) stack = want < 8192 ? 8192 : want > 65536 ? 65536 : want;
     memset(a, 0, sizeof(*a));
     a->overlay = -1;
     if (!img) err = "The program file could not be read.";
@@ -1497,8 +1522,7 @@ void os_run_elf_arg(const char *path, const char *arg)
     if (arg && arg[0]) a->arg = strdup(arg);
     a->q = xQueueCreate(32, sizeof(bv_event_t));
     a->used = true;
-    // big programs (Doom) recurse deeply; the stack must be internal RAM because the drive is flash
-    if (xTaskCreatePinnedToCore(app_task, a->name, len > 100000 ? BOARD_APP_BIG_STACK : 8192, a, 3, &a->task, app_core()) != pdPASS) {
+    if (xTaskCreatePinnedToCore(app_task, a->name, stack, a, 3, &a->task, app_core()) != pdPASS) {
         app_release(a);
         msgbox(NULL, "Programs", "Not enough memory to start the program.", MB_ERROR, MB_OK);
     }
