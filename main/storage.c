@@ -23,6 +23,9 @@
 #if BOARD_HAS_SD
 #include "driver/sdmmc_host.h"
 #include "sdmmc_cmd.h"
+#include "sd_protocol_defs.h"
+#include "diskio_impl.h"
+#include "diskio_sdmmc.h"
 #include "sd_pwr_ctrl_by_on_chip_ldo.h"
 #endif
 
@@ -185,6 +188,87 @@ static volatile bool s_sd_mounted;
 static volatile bool s_sd_eject_req;
 static volatile bool s_sd_ejected;      // stays unmounted until the card has been taken out
 
+// The card's sectors for FAT: ESP-IDF's own driver (diskio_sdmmc.c), plus a recovery. The card shares
+// the P4's one SDMMC controller with the ESP32-C6's SDIO link, and under Wi-Fi traffic a multi-block
+// write now and then never gets its data phase (a stray response timeout from the other slot is seen
+// just before: "handle_idle_state_events unhandled: 00000100"; the write times out after 5 s). The
+// controller then sends no stop command, so the card stays in its receive state and refuses every
+// later command: each write failed until the next start. So after a failed transfer the card gets
+// the stop command (CMD12), is waited for until it is ready again, and the transfer is tried again.
+static sdmmc_card_t *s_wrap_card[FF_VOLUMES];
+
+static esp_err_t sd_cmd(sdmmc_card_t *c, uint32_t opcode, uint32_t arg, int flags, uint32_t *r1)
+{
+    sdmmc_command_t cmd = {.opcode = opcode, .arg = arg, .flags = flags, .timeout_ms = 1000};
+    esp_err_t e = c->host.do_transaction(c->host.slot, &cmd);
+    if (r1) *r1 = cmd.response[0];
+    return e;
+}
+
+// Back to the transfer state, from wherever a broken transfer left the card. True when it got there.
+static bool sd_unstick(sdmmc_card_t *c)
+{
+    uint32_t r1 = 0;
+    sd_cmd(c, MMC_STOP_TRANSMISSION, 0, SCF_CMD_AC | SCF_RSP_R1B | SCF_WAIT_BUSY, NULL);  // refused if it was not in a transfer
+    for (int i = 0; i < 50; i++) {
+        if (sd_cmd(c, MMC_SEND_STATUS, (uint32_t)c->rca << 16, SCF_CMD_AC | SCF_RSP_R1, &r1) == ESP_OK &&
+            MMC_R1_CURRENT_STATE_STATUS(r1) == MMC_R1_CURRENT_STATE_TRAN && (r1 & MMC_R1_READY_FOR_DATA)) return true;
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    ESP_LOGE("disk", "SD card did not recover (status 0x%08x)", (unsigned)r1);
+    return false;
+}
+
+static DRESULT sd_transfer(BYTE pdrv, BYTE *buf, DWORD sector, UINT count, bool write)
+{
+    sdmmc_card_t *c = s_wrap_card[pdrv];
+    for (int tries = 0;; tries++) {
+        esp_err_t e = write ? sdmmc_write_sectors(c, buf, sector, count) : sdmmc_read_sectors(c, buf, sector, count);
+        if (e == ESP_OK) {
+            if (tries) ESP_LOGW("disk", "SD %s of %u sectors at %u went through on try %d", write ? "write" : "read",
+                                (unsigned)count, (unsigned)sector, tries + 1);
+            return RES_OK;
+        }
+        ESP_LOGW("disk", "SD %s of %u sectors at %u failed (0x%x)", write ? "write" : "read", (unsigned)count, (unsigned)sector, e);
+        if (tries >= 2 || !sd_unstick(c)) return RES_ERROR;
+    }
+}
+
+static DSTATUS sd_dio_status(BYTE pdrv) { return 0; }
+static DSTATUS sd_dio_init(BYTE pdrv) { return sdmmc_get_status(s_wrap_card[pdrv]) == ESP_OK ? 0 : STA_NOINIT; }
+static DRESULT sd_dio_read(BYTE pdrv, BYTE *buf, DWORD sector, UINT count) { return sd_transfer(pdrv, buf, sector, count, false); }
+static DRESULT sd_dio_write(BYTE pdrv, const BYTE *buf, DWORD sector, UINT count) { return sd_transfer(pdrv, (BYTE *)buf, sector, count, true); }
+static DRESULT sd_dio_ioctl(BYTE pdrv, BYTE cmd, void *buf)
+{
+    sdmmc_card_t *c = s_wrap_card[pdrv];
+    switch (cmd) {
+    case CTRL_SYNC: return RES_OK;
+    case GET_SECTOR_COUNT: *(DWORD *)buf = c->csd.capacity; return RES_OK;
+    case GET_SECTOR_SIZE: *(WORD *)buf = c->csd.sector_size; return RES_OK;
+#if FF_USE_TRIM
+    case CTRL_TRIM: {
+        if (sdmmc_can_trim(c) != ESP_OK) return RES_PARERR;
+        DWORD first = ((DWORD *)buf)[0], last = ((DWORD *)buf)[1];
+        sdmmc_erase_arg_t how = sdmmc_can_discard(c) == ESP_OK ? SDMMC_DISCARD_ARG : SDMMC_ERASE_ARG;
+        return sdmmc_erase_sectors(c, first, last - first + 1, how) == ESP_OK ? RES_OK : RES_ERROR;
+    }
+#endif
+    }
+    return RES_ERROR;
+}
+
+// After the mount: the same drive number, our functions.
+static void sd_diskio_wrap(sdmmc_card_t *c)
+{
+    static const ff_diskio_impl_t impl = {
+        .init = sd_dio_init, .status = sd_dio_status, .read = sd_dio_read, .write = sd_dio_write, .ioctl = sd_dio_ioctl,
+    };
+    BYTE pdrv = ff_diskio_get_pdrv_card(c);
+    if (pdrv >= FF_VOLUMES) { ESP_LOGW("disk", "SD card's drive not found: no recovery for it"); return; }
+    s_wrap_card[pdrv] = c;
+    ff_diskio_register(pdrv, &impl);
+}
+
 static bool sd_try_mount(void)
 {
     if (!s_sd_pwr) {
@@ -205,7 +289,9 @@ static bool sd_try_mount(void)
     esp_log_level_set("vfs_fat_sdmmc", ESP_LOG_NONE);   // an empty slot is not an error worth a log line every few seconds
     esp_log_level_set("sdmmc_common", ESP_LOG_NONE);
     esp_log_level_set("sdmmc_sd", ESP_LOG_NONE);
-    return esp_vfs_fat_sdmmc_mount(SD_ROOT, &host, &slot, &cfg, &s_card) == ESP_OK;
+    if (esp_vfs_fat_sdmmc_mount(SD_ROOT, &host, &slot, &cfg, &s_card) != ESP_OK) return false;
+    sd_diskio_wrap(s_card);
+    return true;
 }
 
 static void sd_changed(void *arg) { extern void files_refresh_all(void); files_refresh_all(); }
