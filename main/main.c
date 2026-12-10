@@ -76,8 +76,84 @@ static void boot_time_report(void *arg)
                   usb_keyboards(), usb_mice(), usb_devices_mounted());
 }
 
+static void browse_url(void *url) { app_browser(url); free(url); }
+
+#if BOARD_HAS_WIFI_REMOTE
+// The ESP32-C6's firmware (ESP-Hosted coprocessor). c6ota writes a new image into its spare OTA slot
+// and checks it there; the C6 goes on running the old one until c6activate, which makes it boot the
+// new one (the C6 restarts, and with it the Wi-Fi link).
+#include "esp_hosted.h"
+#include "esp_hosted_ota.h"
+static void c6_version(void)
+{
+    esp_hosted_coprocessor_fwver_t v = {0};
+    if (esp_hosted_get_coprocessor_fwversion(&v) == ESP_OK)
+        serial_printf("c6 firmware %u.%u.%u\n", (unsigned)v.major1, (unsigned)v.minor1, (unsigned)v.patch1);
+    else serial_printf("c6 firmware version unknown\n");
+}
+
+static void c6_ota(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) { serial_printf("c6ota: cannot open %s\n", path); return; }
+    enum { CHUNK = 1400 };
+    uint8_t *buf = malloc(CHUNK);
+    esp_err_t e = buf ? esp_hosted_slave_ota_begin() : ESP_ERR_NO_MEM;
+    size_t n, total = 0;
+    int64_t t0 = esp_timer_get_time();
+    while (e == ESP_OK && (n = fread(buf, 1, CHUNK, f)) > 0) {
+        e = esp_hosted_slave_ota_write(buf, n);
+        total += n;
+    }
+    fclose(f);
+    free(buf);
+    if (e == ESP_OK) e = esp_hosted_slave_ota_end();    // the C6 checks the image here
+    serial_printf("c6ota: %u bytes in %u ms: %s\n", (unsigned)total, (unsigned)((esp_timer_get_time() - t0) / 1000),
+                  e == ESP_OK ? "written and verified; c6activate boots it" : esp_err_to_name(e));
+}
+#endif
+
+#if CONFIG_HEAP_TRACING_STANDALONE
+#include "esp_heap_trace.h"
+#include "esp_memory_utils.h"
+static void htrace(const char *arg)
+{
+    static heap_trace_record_t *recs;
+    if (!strcmp(arg, "start")) {
+        if (!recs) recs = heap_caps_calloc(6000, sizeof(*recs), MALLOC_CAP_SPIRAM);
+        heap_trace_stop();
+        heap_trace_init_standalone(recs, 6000);
+        heap_trace_start(HEAP_TRACE_LEAKS);
+        serial_printf("tracing\n");
+    } else {
+        heap_trace_stop();
+        int n = heap_trace_get_count(), shown = 0;
+        size_t total = 0;
+        for (int i = 0; i < n; i++) {
+            heap_trace_record_t r;
+            if (heap_trace_get(i, &r) != ESP_OK || !r.address || !esp_ptr_internal(r.address)) continue;
+            total += r.size;
+            if (shown++ < 80) {
+                serial_printf("%u bytes at %p by", (unsigned)r.size, r.address);
+                for (int k = 0; k < CONFIG_HEAP_TRACING_STACK_DEPTH; k++) serial_printf(" %p", r.alloced_by[k]);
+                serial_printf("\n");
+            }
+        }
+        serial_printf("%d records, internal: %d blocks %u bytes\n", n, shown, (unsigned)total);
+    }
+}
+#endif
+
 bool os_serial_command(const char *cmd, char *arg)
 {
+#if CONFIG_HEAP_TRACING_STANDALONE
+    if (!strcmp(cmd, "htrace")) { htrace(arg); return true; }
+#endif
+#if BOARD_HAS_WIFI_REMOTE
+    if (!strcmp(cmd, "c6ver")) { c6_version(); return true; }
+    if (!strcmp(cmd, "c6ota")) { c6_ota(arg); return true; }
+    if (!strcmp(cmd, "c6activate")) { serial_printf("c6activate: %s\n", esp_err_to_name(esp_hosted_slave_ota_activate())); return true; }
+#endif
     if (!strcmp(cmd, "perf")) { ev_call_sync(run_perf, arg); ev_call_sync(NULL, NULL); return true; }
     if (!strcmp(cmd, "wins")) { ev_call_sync(dump_windows, NULL); return true; }
     if (!strcmp(cmd, "boottime")) { boot_time_report(NULL); return true; }
@@ -126,7 +202,7 @@ bool os_serial_command(const char *cmd, char *arg)
         return true;
     }
 #endif
-    if (!strcmp(cmd, "browse")) { ev_call((void (*)(void *))app_browser, strdup(arg)); vTaskDelay(pdMS_TO_TICKS(300)); ev_call_sync(NULL, NULL); return true; }
+    if (!strcmp(cmd, "browse")) { ev_call(browse_url, strdup(arg)); vTaskDelay(pdMS_TO_TICKS(300)); ev_call_sync(NULL, NULL); return true; }
     if (!strcmp(cmd, "usbport")) {
         usb_host_lib_info_t info = {0};
         usb_host_lib_info(&info);
