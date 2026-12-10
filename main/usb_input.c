@@ -1,6 +1,6 @@
 // USB host HID input on the board's host port: the ESP32-P4's high-speed USB 2.0 OTG controller and
-// the dock plugged into it, or the ESP32-S3's full-speed controller on GPIO19/20 behind a USB-C
-// breakout (docs/BOARD-ESP32S3-VGA.md). Report descriptors are parsed, so keyboards, relative
+// the dock plugged into it, or the ESP32-S3's full-speed controller on its native USB port, GPIO19/20
+// (docs/BOARD-ESP32S3-VGA.md). Report descriptors are parsed, so keyboards, relative
 // mice and absolute pointers (KVMs, tablets) all work, with or without report IDs.
 #include <string.h>
 #include <stdio.h>

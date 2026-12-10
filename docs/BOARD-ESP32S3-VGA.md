@@ -1,18 +1,16 @@
 # ESP32-S3 with a VGA output
 
 The original Bevel OS machine: an ESP32-S3 devkit driving a VGA monitor through a resistor DAC, with a
-keyboard and mouse on the chip's USB host port. Presets `esp32s3` and `esp32s3-ch340`; pins and
+keyboard and mouse on the chip's native USB port, used as a USB host. Presets `esp32s3` and `esp32s3-ch340`; pins and
 features in `main/board_s3.h`.
 
 ## Parts
 
 - **ESP32-S3 devkit with 16 MB flash and 8 MB octal PSRAM (N16R8).** GPIO 33-37 are taken by the octal
   PSRAM. The devkit's UART port (CP210x, CH343 or CH340 bridge) is used for flashing, the console and
-  power. The native USB port's connector must stay unplugged, because the firmware uses GPIO19/20 as a
-  USB host.
+  power; its native USB port (GPIO19/20) is the USB host port for keyboard, mouse, hubs and drives.
 - **Resistors:** three 1 kΩ and three 440 Ω (two 220 Ω in series each).
 - **A VGA cable** cut open, or a VGA socket.
-- **A USB socket for the host port** (a USB-C or USB-A breakout), and a 5 V supply for it.
 - **A VGA monitor.** A VGA-to-HDMI adapter (one that takes a VGA *source*, with its own USB power)
   also works, for capture cards and network KVMs.
 
@@ -53,22 +51,22 @@ with that offset in mind (`POINTER_SPAN_X` / `POINTER_OFFS_X` in `main/display.h
 The scan-out interrupt must stay on the same core as the GUI task (core 1); see
 [PERF-S3.md](PERF-S3.md).
 
-## USB host wiring
+## USB host
 
-| USB socket | Connected to |
-|---|---|
-| D− | GPIO 19 |
-| D+ | GPIO 20 |
-| GND | GND |
-| VBUS | 5 V from an external supply |
+Plug devices into the devkit's native USB port (GPIO19/20), with a USB-C OTG adapter or cable, or wire a
+socket of your own to GPIO19/20. Hubs are supported (`CONFIG_USB_HOST_HUBS_SUPPORTED`).
 
-On the devkit used, the "5Vin" pin sits behind a diode and is input-only: it carries no 5 V when the
-board runs from its UART port, so the USB socket's VBUS needs its own 5 V supply (a second breakout fed
-by a USB charger, joined to the same 5 V node). The same applies to VGA pin 9 if an adapter expects
-power there. A USB-C breakout without CC resistors will not talk to a USB-C-to-USB-C cable; use a USB-A
-socket, or a USB-C one with the right resistors, for that.
+The port has to supply 5 V to the devices, and how that works depends on the devkit:
 
-Hubs are supported (`CONFIG_USB_HOST_HUBS_SUPPORTED`); the hub and its devices draw from that 5 V supply.
+- Some have a solder bridge (marked "USB-OTG") that connects the native port's VBUS
+  to the 5 V rail fed by the UART port. Close it to power devices from the board.
+- Some connect the two through a fuse, resettable or not. That is enough for a keyboard and mouse, but
+  a stick, a floppy or an optical drive may draw more than it passes; bypass it, or use a powered hub.
+- Some put a diode in the way, so the native port gets no 5 V when the board runs from the UART port.
+  Feed 5 V to the port (or a powered hub) from elsewhere.
+
+Check your board's schematic before bridging anything. The same goes for VGA pin 9, if an adapter
+expects 5 V there.
 
 ## Limits of this board
 

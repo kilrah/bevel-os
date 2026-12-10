@@ -1,8 +1,6 @@
 // ESP32-S3 devkit (QFN56 rev v0.2, 16 MB flash, 8 MB octal PSRAM) as it is wired: a resistor DAC
-// into a VGA monitor, keyboard and mouse on a USB-C breakout on the native USB pins. The wiring and
-// hardware notes are in docs/BOARD-ESP32S3-VGA.md.
-//
-// Do not change the VGA pins without asking the human: the DAC is built around these ones.
+// into a VGA monitor, keyboard and mouse on the native USB port. The wiring and hardware notes are
+// in docs/BOARD-ESP32S3-VGA.md, whose pin table must change along with the VGA pins below.
 #pragma once
 
 #define BOARD_NAME            "ESP32-S3 VGA devkit"
@@ -36,7 +34,7 @@
 #define BOARD_PIN_VGA_HSYNC   17
 #define BOARD_PIN_VGA_VSYNC   18
 
-// USB host (keyboard, mouse) on the native USB pins, wired to a USB-C breakout; the board's own
-// USB connector must stay unplugged, and the devices need their own 5 V.
+// USB host (keyboard, mouse, drives) on the native USB port; how it gets 5 V depends on the devkit
+// (docs/BOARD-ESP32S3-VGA.md).
 #define BOARD_PIN_USB_DM      19
 #define BOARD_PIN_USB_DP      20
