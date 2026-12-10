@@ -44,6 +44,10 @@ CONFIG_ESP_HOSTED_CP_TARGET_ESP32C6=y
 CONFIG_SLAVE_IDF_TARGET_ESP32C6=y
 # This is not an Espressif dev board, so select none: esp_hosted's own P4 defaults are the pins above
 CONFIG_ESP_HOSTED_P4_DEV_BOARD_NONE=y
+# The link's transfer buffers in PSRAM: with the 3.x coprocessor (tools/c6fw) they are two 15.5 KB
+# aggregation buffers, about 21 KB of internal RAM otherwise. The C6's stream mode would avoid them,
+# but with it Wi-Fi requests went unanswered for 35 s at start-up and SD card uploads stalled.
+CONFIG_EH_HOST_PORT_DMA_PREFER_SPIRAM=y
 
 # HTTPS through the newer certificate bundle handling
 CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_CROSS_SIGNED_VERIFY=y

@@ -26,3 +26,6 @@ __pycache__/
 
 # Wi-Fi credentials copied between boards by hand: never committed
 disk/System/wifi.ini
+
+# The C6 firmware project's generated configuration (tools/c6fw/sdkconfig.defaults is the source)
+tools/c6fw/sdkconfig

@@ -1,0 +1,42 @@
+# ESP-Hosted coprocessor for the ESP32-C6 on the JC1060P470 board, linked to the ESP32-P4 over SDIO.
+# From ESP-Hosted's examples/ota/coprocessor_ota/cp (sdkconfig.defaults + .esp32c6), Wi-Fi only.
+CONFIG_IDF_TARGET="esp32c6"
+
+CONFIG_ESP_HOSTED=y
+CONFIG_ESP_HOSTED_CP=y
+CONFIG_ESP_HOSTED_CP_FOR_MCU=y
+CONFIG_ESP_HOSTED_CP_RPC_V2=y
+CONFIG_ESP_HOSTED_CP_FEAT_WIFI=y
+
+# Bevel OS does not use Bluetooth
+CONFIG_BT_ENABLED=n
+CONFIG_ESP_WIFI_ENTERPRISE_SUPPORT=n
+
+# SDIO in software aggregation, 3.x's default. Stream mode (what the 2.x firmware used) saves the P4
+# its two 15.5 KB aggregation buffers, but with it Wi-Fi requests went unanswered for 35 s at start-up
+# and SD card uploads stalled; the P4 keeps those buffers in PSRAM instead
+# (CONFIG_EH_HOST_PORT_DMA_PREFER_SPIRAM in sdkconfig.defaults.esp32p4).
+CONFIG_EH_TRANSPORT_CP_SDIO=y
+CONFIG_EH_TRANSPORT_CP_SDIO_MODE_SW_AGGR=y
+
+# The C6 module's 4 MB flash with two OTA slots, so the P4 can update it (serial c6ota/c6activate).
+# An update replaces only the app: the board's C6 keeps the partition table it was flashed with.
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions_eh_cp_ota_4m.csv"
+
+CONFIG_FREERTOS_HZ=1000
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_160=y
+CONFIG_ESP_WIFI_NVS_ENABLED=y
+CONFIG_ESP_CACHE_MALLOC=y
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
+
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=20
+CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=64
+CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=64
+CONFIG_ESP_WIFI_AMPDU_TX_ENABLED=y
+CONFIG_ESP_WIFI_TX_BA_WIN=32
+CONFIG_ESP_WIFI_AMPDU_RX_ENABLED=y
+CONFIG_ESP_WIFI_RX_BA_WIN=32
+CONFIG_ESP_WIFI_RX_IRAM_OPT=y
+CONFIG_ESP_WIFI_IRAM_OPT=y

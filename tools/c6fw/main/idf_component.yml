@@ -1,0 +1,7 @@
+# The same ESP-Hosted version as the P4's host side (main/idf_component.yml, dependencies.lock):
+# the two halves check each other's version when the link comes up.
+dependencies:
+  espressif/esp_hosted:
+    version: '3.0.10'
+  idf:
+    version: '>=5.5'

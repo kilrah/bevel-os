@@ -79,9 +79,10 @@ static void boot_time_report(void *arg)
 static void browse_url(void *url) { app_browser(url); free(url); }
 
 #if BOARD_HAS_WIFI_REMOTE
-// The ESP32-C6's firmware (ESP-Hosted coprocessor). c6ota writes a new image into its spare OTA slot
-// and checks it there; the C6 goes on running the old one until c6activate, which makes it boot the
-// new one (the C6 restarts, and with it the Wi-Fi link).
+// The ESP32-C6's firmware (ESP-Hosted coprocessor, built from tools/c6fw). c6ota writes a new image
+// into its spare OTA slot and checks it there; the C6 goes on running the old one until c6activate,
+// which makes it boot the new one.
+#include "esp_system.h"
 #include "esp_hosted.h"
 #include "esp_hosted_ota.h"
 static void c6_version(void)
@@ -152,7 +153,15 @@ bool os_serial_command(const char *cmd, char *arg)
 #if BOARD_HAS_WIFI_REMOTE
     if (!strcmp(cmd, "c6ver")) { c6_version(); return true; }
     if (!strcmp(cmd, "c6ota")) { c6_ota(arg); return true; }
-    if (!strcmp(cmd, "c6activate")) { serial_printf("c6activate: %s\n", esp_err_to_name(esp_hosted_slave_ota_activate())); return true; }
+    if (!strcmp(cmd, "c6activate")) {
+        // The C6 restarts into the new firmware. The link does not always notice by itself (it kept
+        // polling a C6 that had gone, once), so the P4 restarts too: it resets the C6 and starts the
+        // link afresh.
+        esp_err_t e = esp_hosted_slave_ota_activate();
+        serial_printf("c6activate: %s%s\n", esp_err_to_name(e), e == ESP_OK ? ", restarting" : "");
+        if (e == ESP_OK) { vTaskDelay(pdMS_TO_TICKS(2000)); esp_restart(); }
+        return true;
+    }
 #endif
     if (!strcmp(cmd, "perf")) { ev_call_sync(run_perf, arg); ev_call_sync(NULL, NULL); return true; }
     if (!strcmp(cmd, "wins")) { ev_call_sync(dump_windows, NULL); return true; }
