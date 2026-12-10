@@ -1,8 +1,8 @@
 # Bevel OS
 
-![Bevel OS desktop: the System window, the keyboard shortcut list and the Alt+Tab switcher](docs/img/cover.png)
+![Bevel OS on ESP32-P4](docs/img/cover.png)
 
-A retro-looking desktop operating system for ESP32 microcontrollers. Grey bevelled windows, navy
+A retro-looking multitasking desktop operating system for ESP32 microcontrollers. Grey bevelled windows, navy
 title bars, a taskbar with a start menu, its own bitmap fonts and pixel-art icons, all drawn from
 scratch on top of ESP-IDF and FreeRTOS. It runs built-in programs (files, text editor, picture
 viewer, terminal, settings), loads further programs as ELF files from its own drive, and talks to
@@ -12,7 +12,7 @@ USB keyboards, mice, sticks, floppy and CD drives, Wi-Fi and Ethernet.
 
 | Board | Chip | Screen | Extras |
 |---|---|---|---|
-| **ESP32-S3 devkit (N16R8) with a resistor VGA DAC** | ESP32-S3, 16 MB flash, 8 MB PSRAM | VGA monitor, 640x480, 64 colours, through six resistors | USB host on GPIO19/20, Wi-Fi |
+| **ESP32-S3 devkit (N16R8) with a resistor VGA DAC** | ESP32-S3, 16 MB flash, 8 MB PSRAM | VGA monitor, 640x480, 64 colours, through six resistors | USB host on native port, Wi-Fi |
 | **Guition JC1060P470-V2 / -V3** | ESP32-P4 (V2: rev 1.x, V3: rev 3.x) + ESP32-C6 for Wi-Fi | 7" 1024x600 MIPI-DSI panel, 16-bit colour, GT911 touch | Ethernet, microSD, real-time clock, audio (I2S DAC or on-board speaker), MIPI camera, USB host |
 
 Both build from the same tree; the board is chosen with a CMake preset. Hardware notes for each:
@@ -23,19 +23,28 @@ Both build from the same tree; the board is chosen with a CMake preset. Hardware
 
 <table>
 <tr>
-<td width="33%"><img src="docs/img/apps.png" alt="Files and the text editor"></td>
-<td width="33%"><img src="docs/img/doom.png" alt="Doom running in a window"></td>
-<td width="33%"><img src="docs/img/browser.png" alt="The web browser showing FrogFind search results"></td>
+<td width="33%"><img src="docs/img/p4_taskmanager.png" alt="P4 desktop, background and task manager"></td>
+<td width="33%"><img src="docs/img/p4_doom_player.png" alt="P4 Doom and music player"></td>
+<td width="33%"><img src="docs/img/p4_apps.png" alt="P4 browser, text editor, terminal, file manager"></td>
 </tr>
 <tr>
-<td>Files and the Text Editor</td>
-<td>Doom (shareware E1M1) as a loadable program</td>
+<td>P4 desktop, background and task manager</td>
+<td>P4 Doom and music player, audio streams mixed</td>
+<td>P4 browser, text editor, terminal, file manager</td>
+</tr>
+<tr>
+<td width="33%"><img src="docs/img/s3_photo.png" alt="S3 Files and photo viewer"></td>
+<td width="33%"><img src="docs/img/s3_net_settings.png" alt="Settings and Wi-Fi"></td>
+<td width="33%"><img src="docs/img/s3_browser.png" alt="The browser in text mode on the S3"></td>
+</tr>
+<tr>
+<td>S3 photo viewer displaying a photo from a floppy</td>
+<td>Settings and Wi-Fi</td>
 <td>The browser in text mode on the S3</td>
 </tr>
 </table>
 
-These are pixel-exact framebuffer dumps from the S3 board taken over the serial port
-(`tools/bv.py dump`), shown at 2x. More in [captures/](captures/).
+These are screenshots taken from the boards using the remote desktop viewer.
 
 ## Features
 
@@ -138,7 +147,7 @@ Bevel OS began as [andrisgauracs/bevel-os](https://github.com/andrisgauracs/beve
 experiment in whether an AI coding agent (Claude Fable 5.2 in Claude Code) could write a desktop OS
 for a microcontroller: the ESP32-S3 VGA machine, built in one session. This repository continues
 it with the P4 board, true colour, touch, audio, removable drives, networking, the program
-interface and the programs that use it.
+interface and more programs that use it.
 
 ## Licence
 
