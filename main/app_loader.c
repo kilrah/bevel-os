@@ -106,6 +106,9 @@ typedef struct {
     struct { int16_t id; uint8_t flags; } mstate[48];
     int busy;                   // busy(1) not yet undone
     int last_rw, last_rh;       // the last size sent as BV_RESIZE
+    volatile int ending;        // being ended (app_end): its tasks stop at their next way out of the OS
+    uint32_t end_since;         // when that began
+    bool end_stalled;           // its next look could not get a timer (hung_check takes over)
 } app_t;
 
 static app_t s_apps[MAX_APPS];
@@ -132,13 +135,16 @@ static volatile int *api_count(app_t *a)
 
 static app_t *app_by_id(int id)
 {
-    for (int i = 0; i < MAX_APPS; i++) if (s_apps[i].used && s_apps[i].id == id) return &s_apps[i];
+    for (int i = 0; i < MAX_APPS; i++) if (s_apps[i].used && !s_apps[i].ending && s_apps[i].id == id) return &s_apps[i];
     return NULL;
 }
 
-#define ENTER app_t *a = cur_app(); if (!a) return; volatile int *in_api_ = api_count(a); (*in_api_)++
-#define ENTER_R(r) app_t *a = cur_app(); if (!a) return r; volatile int *in_api_ = api_count(a); (*in_api_)++
-#define LEAVE (*in_api_)--
+// A task of a program that is being ended stops for good where it holds nothing of the OS: on its way
+// into the OS (not from inside another call) and on its way out, and waits there to be deleted.
+static void __attribute__((noreturn)) app_park(void) { for (;;) vTaskSuspend(NULL); }
+#define ENTER app_t *a = cur_app(); if (!a) return; volatile int *in_api_ = api_count(a); if (a->ending && !*in_api_) app_park(); (*in_api_)++
+#define ENTER_R(r) app_t *a = cur_app(); if (!a) return r; volatile int *in_api_ = api_count(a); if (a->ending && !*in_api_) app_park(); (*in_api_)++
+#define LEAVE do { if (--(*in_api_) == 0 && a->ending) app_park(); } while (0)
 
 // ---------------------------------------------------------------- GUI side of an app window
 
@@ -638,19 +644,9 @@ static int api_big_stack_call(void (*fn)(void *), void *arg, int stack_bytes)
     return 0;
 }
 
-// on the GUI task, with the app's other tasks gone or suspended
+// on the GUI task, with the app's tasks gone (app_end_step deleted the big-stack one)
 static void big_end(app_t *a)
 {
-    if (a->big) {
-        for (int tries = 0; tries < 200; tries++) {     // not while it holds a lock in the OS
-            vTaskSuspend(a->big);
-            if (!a->in_api) break;
-            vTaskResume(a->big);
-            vTaskDelay(pdMS_TO_TICKS(5));
-        }
-        vTaskDeleteWithCaps(a->big);
-        a->big = NULL;
-    }
     if (a->big_go) { vSemaphoreDelete(a->big_go); a->big_go = NULL; }
     if (a->big_done) { vSemaphoreDelete(a->big_done); a->big_done = NULL; }
     a->big_exit = false;
@@ -865,7 +861,7 @@ static void app_exit(int code)
         ev_call(gui_app_exited, a);
         for (;;) vTaskSuspend(NULL);
     }
-    if (a) ev_call(gui_app_exited, a);
+    if (a) { a->task = NULL; ev_call(gui_app_exited, a); }    // a->task: see app_task
     vTaskDelete(NULL);
     for (;;) { }
 }
@@ -1187,7 +1183,7 @@ static int api_fetch(const bv_fetch_t *q, bv_fetch_result_t *res)
     if (!q || !res) return BV_NET_UNREACHABLE;
     ENTER_R(BV_NET_UNREACHABLE);
     net_req_t r = {q->method, q->url, q->headers, q->body, q->body_len, q->max_bytes, q->timeout_ms,
-                   q->cancel, q->progress, fetch_grow, api_free};
+                   q->cancel, q->progress, fetch_grow, api_free, &a->ending};
     net_resp_t out;
     net_request(&r, &out);
     res->status = out.status;
@@ -1261,25 +1257,12 @@ static void gui_cleanup(void *arg)
 {
     app_t *a = arg;
     if (a->win) { a->win->user = NULL; a->win->on_close = NULL; wm_destroy(a->win); a->win = NULL; }
+    a->canvas_w = NULL;         // it went with the window
 }
 
-// Stop a task outside an OS call, so no lock is left held, and delete it. If it does not come out of
-// the OS within a second (a dialog it is waiting for, say) it is deleted anyway, as before.
-static void task_end(TaskHandle_t t, volatile int *in_api)
-{
-    for (int tries = 0; tries < 200; tries++) {
-        vTaskSuspend(t);
-        if (!*in_api) break;
-        vTaskResume(t);
-        vTaskDelay(pdMS_TO_TICKS(5));
-    }
-    vTaskDelete(t);
-}
-
-// Free everything an app owned. GUI task, after the app's main task is gone.
+// Free everything an app owned. GUI task, once all of the app's tasks are gone.
 static void app_release(app_t *a)
 {
-    if (a->worker) { task_end(a->worker, &a->w_in_api); a->worker = NULL; }
     big_end(a);
     audio_stop_owner(a);
     while (a->busy > 0) { a->busy--; wm_busy(false); }
@@ -1315,18 +1298,64 @@ static void app_release(app_t *a)
     a->used = false;
 }
 
-static void gui_app_exited(void *arg)
+// Ending a program. A task must not be deleted inside an OS call: a lock taken there, or what the call
+// had allocated (a network connection: its buffers and socket, about 11 KB of internal RAM), would be
+// lost for good, and the internal heap runs out after a few such ends. So the window goes at once,
+// the program is marked as ending (a fetch in progress stops at its next check; ENTER and LEAVE stop
+// a task at its next way into or out of the OS), and each task is deleted once it is outside the OS,
+// looked at again every 50 ms. One that has not come out after END_WAIT_MS (a connection attempt
+// lasts up to 12 s) is deleted anyway.
+#define END_WAIT_MS 30000
+
+// Delete task t if it is outside the OS, or anyway with force. Never waits.
+static bool task_try_end(TaskHandle_t t, volatile int *in_api, bool caps, bool force)
+{
+    if (!force && *in_api) return false;
+    vTaskSuspend(t);
+    if (!force && *in_api) { vTaskResume(t); return false; }   // it went in just now
+    if (caps) vTaskDeleteWithCaps(t); else vTaskDelete(t);
+    return true;
+}
+
+static void app_end_step(void *arg)
 {
     app_t *a = arg;
-    if (!a->used) return;
-    vTaskDelay(pdMS_TO_TICKS(20)); // let the task finish deleting itself
-    if (a->big_exit) task_end(a->task, &a->in_api);    // exit() on the big stack: the main task still waits
+    if (!a->used || !a->ending) return;
+    a->end_stalled = false;
+    bool force = os_uptime_ms() - a->end_since > END_WAIT_MS;
+    // the worker, then the big-stack task: the main task waits for it, and they share in_api
+    if (a->worker) { if (!task_try_end(a->worker, &a->w_in_api, false, force)) goto later; a->worker = NULL; }
+    if (a->big) { if (!task_try_end(a->big, &a->in_api, true, force)) goto later; a->big = NULL; }
+    if (a->task) { if (!task_try_end(a->task, &a->in_api, false, force)) goto later; a->task = NULL; }
+    if (force) ESP_LOGW("apps", "%s: a task still inside the OS after %d s was deleted anyway", a->name, END_WAIT_MS / 1000);
     bool again = a->relaunch && !a->crashed;
     char path[300], *start_arg = again && a->arg ? strdup(a->arg) : NULL;
     strlcpy(path, a->path, sizeof(path));
     app_release(a);
     if (again) os_run_elf_arg(path, start_arg);
     free(start_arg);
+    return;
+later:
+    if (!timer_add(50, false, app_end_step, a)) a->end_stalled = true;   // no timer free: hung_check looks again
+}
+
+// GUI task: end the app, whichever of its tasks are still there (a->task, a->worker, a->big).
+static void app_end(app_t *a)
+{
+    if (!a->used || a->ending) return;
+    a->ending = 1;
+    a->end_since = os_uptime_ms();
+    gui_cleanup(a);
+    app_end_step(a);
+}
+
+static void gui_app_exited(void *arg)
+{
+    app_t *a = arg;
+    if (!a->used || a->ending) return;
+    vTaskDelay(pdMS_TO_TICKS(20)); // let the task finish deleting itself
+    if (!a->big_exit) a->task = NULL;  // gone; after exit() on the big stack the main task still waits
+    app_end(a);
 }
 
 static void app_task(void *arg)
@@ -1335,6 +1364,7 @@ static void app_task(void *arg)
     char *argv[2] = {(char *)&s_api, a->arg ? a->arg : a->path};   // the file it was opened with, or its own path
     a->last_poll_ms = os_uptime_ms();
     esp_elf_request(&a->elf, 0, APP_MAGIC, argv);
+    a->task = NULL;     // before the handle goes stale: the Tasks window reads it (os_task_cpu)
     ev_call(gui_app_exited, a);
     vTaskDelete(NULL);
 }
@@ -1359,13 +1389,16 @@ static void gui_app_crashed(void *arg)
     snprintf(msg, sizeof(msg), "%s has stopped because of %s (at 0x%08x, address 0x%08x).\n\nIt was closed. Everything else keeps running.",
              name, why, (unsigned)a->crash_pc, (unsigned)a->crash_addr);
     serial_printf("[app] %s crashed: cause %u pc %08x addr %08x\n", name, (unsigned)a->crash_cause, (unsigned)a->crash_pc, (unsigned)a->crash_addr);
-    if (a->crash_task == a->big) {      // the main task waits for it
+    // the faulting task waits in app_crash_landing, outside the OS; the others end with the app
+    if (a->crash_task == a->big) {
         vTaskDeleteWithCaps(a->big);
         a->big = NULL;
-        task_end(a->task, &a->in_api);
-    } else vTaskDelete(a->crash_task);  // waiting in app_crash_landing
-    if (a->crash_task == a->worker) { a->worker = NULL; task_end(a->task, &a->in_api); }
-    app_release(a);                     // ends the worker if it was the main task that faulted
+    } else {
+        vTaskDelete(a->crash_task);
+        if (a->crash_task == a->worker) a->worker = NULL;
+        if (a->crash_task == a->task) a->task = NULL;
+    }
+    app_end(a);
     msgbox(NULL, "Program error", msg, MB_ERROR, MB_OK);
 }
 
@@ -1441,7 +1474,7 @@ static bool hand_over(const char *path, const char *arg)
         }
     for (int i = 0; i < MAX_APPS && !to; i++) {             // still starting up: no window yet
         app_t *a = &s_apps[i];
-        if (a->used && a->single && !strcasecmp(a->path, path)) to = a;
+        if (a->used && !a->ending && a->single && !strcasecmp(a->path, path)) to = a;
     }
     if (!to) return false;
     pend_t *p = malloc(sizeof(pend_t) + strlen(arg) + 1);
@@ -1578,8 +1611,7 @@ bool os_task_kill(int task_id)
 {
     app_t *a = app_by_id(task_id);
     if (!a) return false;
-    task_end(a->task, &a->in_api);     // outside of an OS call, so no lock is left held
-    app_release(a);                     // and the worker the same way
+    app_end(a);                         // each task outside of an OS call, so no lock is left held
     return true;
 }
 
@@ -1589,6 +1621,7 @@ static void hung_check(void *arg)
     uint32_t now = os_uptime_ms();
     for (int i = 0; i < MAX_APPS; i++) {
         app_t *a = &s_apps[i];
+        if (a->used && a->end_stalled) app_end_step(a);
         if (!a->used || !a->win) continue;
         bool hung = a->q && uxQueueMessagesWaiting(a->q) > 0 && now - a->last_poll_ms > 3000;
         bool was = a->win->flags & WIN_HUNG;

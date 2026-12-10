@@ -399,6 +399,8 @@ static void set_headers(esp_http_client_handle_t c, const char *headers)
     }
 }
 
+static bool stopped(const net_req_t *r) { return (r->cancel && *r->cancel) || (r->abort && *r->abort); }
+
 static void release(const net_req_t *r, void *p) { if (p) { if (r->release) r->release(p); else free(p); } }
 
 static int request_once(const net_req_t *r, const char *url_in, net_resp_t *out)
@@ -433,7 +435,7 @@ static int request_once(const net_req_t *r, const char *url_in, net_resp_t *out)
         hc.hlen = 0;
         if (hc.hdrs) hc.hdrs[0] = 0;
         out->type[0] = 0;
-        if (r->cancel && *r->cancel) { status = -4; break; }
+        if (stopped(r)) { status = -4; break; }
         esp_http_client_set_method(c, method);
         esp_http_client_set_header(c, "Accept", "text/html,text/plain,*/*;q=0.5");
         esp_http_client_set_header(c, "Accept-Encoding", "identity");
@@ -468,7 +470,7 @@ static int request_once(const net_req_t *r, const char *url_in, net_resp_t *out)
         buf = r->grow ? r->grow(NULL, 0, cap) : heap_caps_malloc(cap, MALLOC_CAP_SPIRAM);
         if (!buf) { status = -5; break; }
         for (;;) {
-            if (r->cancel && *r->cancel) { status = -4; break; }
+            if (stopped(r)) { status = -4; break; }
             if (n + 4096 + 1 > cap) {
                 if (cap >= max_bytes) { status = -3; break; }
                 int nc = cap * 2 > max_bytes + 1 ? max_bytes + 1 : cap * 2;
@@ -512,7 +514,7 @@ int net_request(const net_req_t *r, net_resp_t *out)
     if (!net_online()) return out->status = -1;
     int st = request_once(r, r->url, out);
     // many sites no longer answer on plain http at all: try the secure address
-    if (st == -2 && !strncasecmp(r->url, "http://", 7) && !(r->cancel && *r->cancel)) {
+    if (st == -2 && !strncasecmp(r->url, "http://", 7) && !stopped(r)) {
         char https[520];
         snprintf(https, sizeof(https), "https://%s", r->url + 7);
         st = request_once(r, https, out);

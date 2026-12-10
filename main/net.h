@@ -32,6 +32,7 @@ typedef struct {
     volatile int *cancel, *progress;
     void *(*grow)(void *old, size_t keep, size_t size);
     void (*release)(void *p);
+    volatile int *abort;                    // like cancel, set by the OS: the program that asked is closing
 } net_req_t;
 typedef struct { int status; char *body; int len; char *headers; char type[96]; char url[512]; } net_resp_t;
 int net_request(const net_req_t *r, net_resp_t *out);
