@@ -70,3 +70,8 @@ if(NOT IDF_TARGET STREQUAL "esp32s3")
     # handlers are installed per core instead (app_loader.c).
     target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=xt_unhandled_exception")
 endif()
+if(IDF_TARGET STREQUAL "esp32p4")
+    # The SD card and the ESP32-C6's SDIO link share one SDMMC controller: storage.c puts a lock around
+    # every command of both, held past a multi-block transfer's stop command.
+    target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=sdmmc_host_do_transaction")
+endif()

@@ -27,6 +27,9 @@
 #include "diskio_impl.h"
 #include "diskio_sdmmc.h"
 #include "sd_pwr_ctrl_by_on_chip_ldo.h"
+#include "soc/sdmmc_struct.h"
+#include "soc/sdmmc_reg.h"
+#include "esp_timer.h"
 #endif
 
 static wl_handle_t s_wl = WL_INVALID_HANDLE;
@@ -188,13 +191,80 @@ static volatile bool s_sd_mounted;
 static volatile bool s_sd_eject_req;
 static volatile bool s_sd_ejected;      // stays unmounted until the card has been taken out
 
-// The card's sectors for FAT: ESP-IDF's own driver (diskio_sdmmc.c), plus a recovery. The card shares
-// the P4's one SDMMC controller with the ESP32-C6's SDIO link, and under Wi-Fi traffic a multi-block
-// write now and then never gets its data phase (a stray response timeout from the other slot is seen
-// just before: "handle_idle_state_events unhandled: 00000100"; the write times out after 5 s). The
-// controller then sends no stop command, so the card stays in its receive state and refuses every
-// later command: each write failed until the next start. So after a failed transfer the card gets
-// the stop command (CMD12), is waited for until it is ready again, and the transfer is tried again.
+// The card shares the P4's one SDMMC controller with the ESP32-C6's SDIO link (slot 1), and under Wi-Fi
+// traffic a write now and then broke: a response timeout came in outside any command
+// ("handle_idle_state_events unhandled: 00000100"), the card was left in its receive state, and the
+// next write timed out after 5 s. A multi-block read or write ends with a stop command (CMD12) that the
+// controller sends by itself after the data, but ESP-IDF's driver counts the transfer as done at the
+// end of the data and hands the controller to the other slot right then. So every command of either
+// slot goes through this one lock, and after a multi-block transfer the lock is held until the
+// controller reports the stop command done (ACD: never enabled as an interrupt, so the ISR leaves its
+// raw bit alone; it takes microseconds). Whether that was the cause is not settled (a stop command
+// that reached the card garbled was seen once since), so the last commands are kept, printed when a
+// transfer fails. Linked in place of ESP-IDF's sdmmc_host_do_transaction (main/CMakeLists.txt), which
+// both cards were set up with.
+static StaticSemaphore_t s_bus_lock_buf;
+static SemaphoreHandle_t s_bus_lock;
+static uint32_t s_stop_waits_missed;
+static int s_busy_polls;     // status asks in a row that found the card still busy
+
+typedef struct { int64_t t; uint32_t arg, rsp, stop_rsp, len; uint16_t us; uint8_t slot, op; int16_t err; } sd_trace_t;
+#define SD_TRACE_N 16
+static sd_trace_t s_trace[SD_TRACE_N];
+static unsigned s_trace_n;
+
+static void sd_trace_dump(void)
+{
+    sd_trace_t tr[SD_TRACE_N];
+    xSemaphoreTake(s_bus_lock, portMAX_DELAY);
+    unsigned n = s_trace_n;
+    memcpy(tr, s_trace, sizeof(tr));
+    xSemaphoreGive(s_bus_lock);
+    int64_t now = esp_timer_get_time();
+    for (unsigned i = n > SD_TRACE_N ? n - SD_TRACE_N : 0; i < n; i++) {
+        const sd_trace_t *e = &tr[i % SD_TRACE_N];
+        ESP_LOGW("disk", "  -%lldus slot %d CMD%d arg %08x len %u -> 0x%x rsp %08x stop %08x in %uus", now - e->t, e->slot,
+                 e->op, (unsigned)e->arg, (unsigned)e->len, e->err, (unsigned)e->rsp, (unsigned)e->stop_rsp, e->us);
+    }
+}
+
+__attribute__((constructor)) static void sd_bus_lock_init(void) { s_bus_lock = xSemaphoreCreateMutexStatic(&s_bus_lock_buf); }
+
+esp_err_t __real_sdmmc_host_do_transaction(int slot, sdmmc_command_t *cmd);
+esp_err_t __wrap_sdmmc_host_do_transaction(int slot, sdmmc_command_t *cmd)
+{
+    bool auto_stop = cmd->data && cmd->datalen > 0 &&
+                     (cmd->opcode == MMC_WRITE_BLOCK_MULTIPLE || cmd->opcode == MMC_READ_BLOCK_MULTIPLE);
+    // After a write ESP-IDF asks the card for its status until it is done programming, back to back for
+    // the first 100 ms: a core kept busy, and the controller with it, for as long as the card takes
+    // (about 10 asks a write, and now and then hundreds of ms). Past the first few asks, one per tick.
+    bool status = cmd->opcode == MMC_SEND_STATUS;
+    if (status && s_busy_polls >= 8) vTaskDelay(1);
+    xSemaphoreTake(s_bus_lock, portMAX_DELAY);
+    if (auto_stop) SDMMC.rintsts.val = SDMMC_INTMASK_ACD;
+    int64_t t0 = esp_timer_get_time();
+    esp_err_t e = __real_sdmmc_host_do_transaction(slot, cmd);
+    if (auto_stop) {
+        int64_t until = esp_timer_get_time() + 10000;
+        while (!(SDMMC.rintsts.val & SDMMC_INTMASK_ACD) && esp_timer_get_time() < until) {}
+        if (SDMMC.rintsts.val & SDMMC_INTMASK_ACD) SDMMC.rintsts.val = SDMMC_INTMASK_ACD;
+        else if (e == ESP_OK && s_stop_waits_missed++ < 5)
+            ESP_LOGW("disk", "SD stop command not reported done (opcode %d)", (int)cmd->opcode);
+    }
+    int64_t t1 = esp_timer_get_time();
+    s_trace[s_trace_n++ % SD_TRACE_N] = (sd_trace_t){
+        .t = t0, .arg = cmd->arg, .rsp = cmd->response[0], .stop_rsp = auto_stop ? SDMMC.resp[1] : 0,
+        .us = (uint16_t)(t1 - t0 > 65535 ? 65535 : t1 - t0), .len = (uint32_t)cmd->datalen,
+        .slot = (uint8_t)slot, .op = (uint8_t)cmd->opcode, .err = (int16_t)e};
+    if (status) s_busy_polls = e == ESP_OK && !(cmd->response[0] & MMC_R1_READY_FOR_DATA) ? s_busy_polls + 1 : 0;
+    xSemaphoreGive(s_bus_lock);
+    return e;
+}
+
+// The card's sectors for FAT: ESP-IDF's own driver (diskio_sdmmc.c), plus a recovery for a transfer
+// that breaks anyway: the card may then be left in a transfer, refusing every later command. So after
+// a failed transfer the card gets the stop command (CMD12), is waited for until it is ready again, and
+// the transfer is tried again.
 static sdmmc_card_t *s_wrap_card[FF_VOLUMES];
 
 static esp_err_t sd_cmd(sdmmc_card_t *c, uint32_t opcode, uint32_t arg, int flags, uint32_t *r1)
@@ -230,6 +300,7 @@ static DRESULT sd_transfer(BYTE pdrv, BYTE *buf, DWORD sector, UINT count, bool 
             return RES_OK;
         }
         ESP_LOGW("disk", "SD %s of %u sectors at %u failed (0x%x)", write ? "write" : "read", (unsigned)count, (unsigned)sector, e);
+        if (!tries) sd_trace_dump();
         if (tries >= 2 || !sd_unstick(c)) return RES_ERROR;
     }
 }

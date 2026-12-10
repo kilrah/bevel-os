@@ -108,38 +108,46 @@ static void sample(void *arg)
 // Every task's name, core, priority and CPU time. Not uxTaskGetSystemState: on two cores it holds
 // interrupts off while it measures every task's unused stack byte by byte, milliseconds with a big
 // stack in PSRAM (a program's script stack), long enough to upset the S3's VGA scan-out and the P4's
-// panel. The snapshot and vTaskGetInfo without the stack keep the scheduler away from this core.
+// panel. The snapshot and vTaskGetInfo without the stack take microseconds.
 //
 // That alone is not enough: the other core can still free a task's control block meanwhile (its idle
 // task cleaning up a task that deleted itself, or a task there deleting another), and reading the
 // freed block crashed the Tasks window once. So the other core is held for that short while, by a
 // spin in its IPC task (the highest priority there): no other task runs on it then, and a task switch
-// never happens inside the kernel's critical sections, so its task lists are whole.
+// never happens inside the kernel's critical sections, so its task lists are whole. Both cores also
+// keep their interrupts off meanwhile: the tick interrupt moves woken tasks from list to list, and the
+// walk, which takes no lock, once followed a moved task onto another list's end marker and read a
+// task pointer out of it (a crash with the Tasks window open while programs started).
 typedef struct { TaskHandle_t t; char name[configMAX_TASK_NAME_LEN]; uint64_t rt; unsigned prio; int core; } task_row_t;
 #define TASK_ROWS_MAX 64
 
 #if configNUMBER_OF_CORES > 1
 static volatile int s_hold;     // 1: asked, 2: the other core spins, 0: let it go
+static portMUX_TYPE s_hold_mux = portMUX_INITIALIZER_UNLOCKED;
 static void hold_core(void *arg)
 {
+    portENTER_CRITICAL(&s_hold_mux);                // interrupts off on this core
     int64_t until = esp_timer_get_time() + 5000;    // never more than 5 ms, whatever happens here
     s_hold = 2;
     while (s_hold == 2 && esp_timer_get_time() < until) { }
     s_hold = 0;
+    portEXIT_CRITICAL(&s_hold_mux);
 }
 #endif
+static portMUX_TYPE s_rows_mux = portMUX_INITIALIZER_UNLOCKED;
 
 static int task_rows(task_row_t *rows)
 {
     TaskSnapshot_t *snap = malloc(TASK_ROWS_MAX * sizeof(TaskSnapshot_t));
     if (!snap) return 0;
 #if configNUMBER_OF_CORES > 1
-    // esp_ipc_call returns once hold_core has started on the other core
+    // esp_ipc_call returns once hold_core has been started on the other core, maybe before it spins
     s_hold = 1;
     bool held = esp_ipc_call(1 - xPortGetCoreID(), hold_core, NULL) == ESP_OK;
+    for (int64_t until = esp_timer_get_time() + 1000; held && s_hold == 1 && esp_timer_get_time() < until; ) { }
     if (!held || s_hold != 2) { s_hold = 0; free(snap); return 0; }    // no safe look this time
 #endif
-    vTaskSuspendAll();
+    portENTER_CRITICAL(&s_rows_mux);                // interrupts off here too (and so no task switch)
     int n = (int)uxTaskGetSnapshotAll(snap, TASK_ROWS_MAX, NULL);
     for (int i = 0; i < n; i++) {
         TaskStatus_t st;
@@ -155,7 +163,7 @@ static int task_rows(task_row_t *rows)
     if (s_hold != 2) n = 0;     // the other core went back to work before the end: do not trust the look
     s_hold = 0;
 #endif
-    xTaskResumeAll();
+    portEXIT_CRITICAL(&s_rows_mux);
     free(snap);
     return n;
 }

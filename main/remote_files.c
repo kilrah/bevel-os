@@ -31,6 +31,7 @@
 static const char *TAG = "remote";
 
 #define CHUNK 8192
+#define UP_CHUNK 32768     // uploads: see put_post()
 
 // ---------------------------------------------------------------- the page
 
@@ -262,18 +263,28 @@ static esp_err_t put_post(httpd_req_t *req)
     snprintf(part, sizeof(part), "%s.part", path);
     FILE *f = fopen(part, "wb");
     if (!f) return fail(req, "500 Internal Server Error", "Could not create the file.");
-    char *buf = heap_caps_malloc(CHUNK, MALLOC_CAP_INTERNAL);
+    // A whole buffer at a time to the file: the network hands over a few KB per call, and written as
+    // they came, each piece became its own write to the card, with the card's programming wait after
+    // it (16839 writes for 40 MB). 32 KB is a cluster of a card's FAT, written by FATFS straight from
+    // here in one go: in PSRAM, which the SD controller reaches by DMA, aligned to its cache lines.
+    char *buf = heap_caps_aligned_alloc(64, UP_CHUNK, MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
+    if (!buf) buf = heap_caps_aligned_alloc(64, UP_CHUNK, MALLOC_CAP_DEFAULT);
     if (!buf) { fclose(f); unlink(part); return fail(req, "500 Internal Server Error", "No memory."); }
-    size_t left = req->content_len;
+    size_t left = req->content_len, have = 0;
     bool ok = true;
     int timeouts = 0;
     while (left > 0 && ok) {
-        int r = httpd_req_recv(req, buf, left < CHUNK ? left : CHUNK);
+        size_t want = UP_CHUNK - have;
+        int r = httpd_req_recv(req, buf + have, left < want ? left : want);
         if (r == HTTPD_SOCK_ERR_TIMEOUT && ++timeouts < 5) continue;
         if (r <= 0) { ok = false; break; }
         timeouts = 0;
-        ok = fwrite(buf, 1, r, f) == (size_t)r;
+        have += r;
         left -= r;
+        if (have == UP_CHUNK || left == 0) {
+            ok = fwrite(buf, 1, have, f) == have;
+            have = 0;
+        }
     }
     free(buf);
     if (fclose(f) != 0) ok = false;
