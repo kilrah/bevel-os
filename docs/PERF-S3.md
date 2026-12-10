@@ -1,4 +1,4 @@
-# Bevel OS performance log
+# ESP32-S3 performance log
 
 All numbers are measured on the board (ESP32-S3 N16R8, 240 MHz, octal PSRAM at 80 MHz) with the
 `perf` serial command (`tools/bv.py cmd "perf all" 60`) while the display is running at

@@ -21,7 +21,7 @@
 
 static const char *TAG = "vga";
 
-// Pin map: the resistor DAC is built around these ones, see board_s3.h and docs/HANDOFF.md.
+// Pin map: the resistor DAC is built around these ones, see board_s3.h and docs/BOARD-ESP32S3-VGA.md.
 #define PIN_R_LO BOARD_PIN_VGA_R_LO
 #define PIN_R_HI BOARD_PIN_VGA_R_HI
 #define PIN_G_LO BOARD_PIN_VGA_G_LO

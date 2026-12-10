@@ -24,8 +24,10 @@ __pycache__/
 .vscode/settings.json
 .clangd
 
-# Wi-Fi credentials copied between boards by hand: never committed
+# Wi-Fi credentials and settings copied between boards by hand: never committed
 disk/System/wifi.ini
+disk/System/settings.ini
 
 # The C6 firmware project's generated configuration (tools/c6fw/sdkconfig.defaults is the source)
 tools/c6fw/sdkconfig
+

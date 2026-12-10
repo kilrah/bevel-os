@@ -287,7 +287,7 @@ static void hosted_up(void *arg, esp_event_base_t base, int32_t id, void *data) 
 static void gui_task(void *unused)
 {
     // On the VGA board the scan-out interrupt runs on the core that starts the panel, which is this
-    // one: the window manager and the scan-out then share core 1 (docs/PERF.md).
+    // one: the window manager and the scan-out then share core 1 (docs/PERF-S3.md).
     ESP_ERROR_CHECK(disp_init());
     // From here until boot_done() the splash owns the logical framebuffer: the desktop appears only
     // when everything that answers the mouse is up, and the bar says what is still being started.

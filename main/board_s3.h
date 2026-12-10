@@ -1,6 +1,6 @@
 // ESP32-S3 devkit (QFN56 rev v0.2, 16 MB flash, 8 MB octal PSRAM) as it is wired: a resistor DAC
-// into a VGA monitor, keyboard and mouse on a USB-C breakout on the native USB pins. The hardware
-// notes, including the two approved wiring changes, are in docs/NOTES.md and docs/HANDOFF-AMENDMENT-USB.md.
+// into a VGA monitor, keyboard and mouse on a USB-C breakout on the native USB pins. The wiring and
+// hardware notes are in docs/BOARD-ESP32S3-VGA.md.
 //
 // Do not change the VGA pins without asking the human: the DAC is built around these ones.
 #pragma once

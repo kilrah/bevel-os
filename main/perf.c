@@ -1,6 +1,6 @@
 // Benchmarks ("perf" serial command, or the Benchmark app). On the VGA board every number also
 // reports the scan-out's worst-case slack while the test ran, because a fast primitive that starves
-// the display of PSRAM bandwidth is not a win (docs/PERF.md).
+// the display of PSRAM bandwidth is not a win (docs/PERF-S3.md).
 #include <stdio.h>
 #include <string.h>
 #include "freertos/FreeRTOS.h"

@@ -29,7 +29,7 @@ void rect_union(rect_t *out, const rect_t *a, const rect_t *b)
 
 #if HAS_PIE
 // 128-bit PIE moves: the VGA scan-out reads the framebuffer straight out of PSRAM, so filling it
-// fast enough is what decides whether the picture underruns (docs/PERF.md).
+// fast enough is what decides whether the picture underruns (docs/PERF-S3.md).
 void IRAM_ATTR k_copy(uint8_t *dst, const uint8_t *src, int n)
 {
     if (n >= 64 && (((uintptr_t)dst ^ (uintptr_t)src) & 15) == 0) {

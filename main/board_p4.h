@@ -1,6 +1,6 @@
-// Guition JC1060P470-V2 (ESP32-P4 + ESP32-C6): every pin and bus the OS uses, in one place.
-// The full hardware notes are in the board's own docs folder. Only the -V2 version of the board: the
-// JC1060P470 exists in three versions, and on the others the display does not work.
+// Guition JC1060P470-V2 and -V3 (ESP32-P4 + ESP32-C6): every pin and bus the OS uses, in one place.
+// The two differ only in the P4's chip revision (presets esp32p4 and esp32p4-v3); on the board's other
+// version the display does not work. Board notes: docs/BOARD-JC1060P470.md.
 #pragma once
 
 #define BOARD_NAME            "Guition JC1060P470-V2"

@@ -556,7 +556,7 @@ static void api_stream_level(int volume, int pan) { audio_stream_level(cur_app()
 static void api_stream_close(void) { audio_stream_close(cur_app()); }
 
 // Which core a new task of a program goes on. On the S3, core 1 belongs to the VGA scan-out and the
-// GUI (docs/PERF.md), so programs stay on SYS_CORE. On the P4 the panel needs no CPU, so each task is
+// GUI (docs/PERF-S3.md), so programs stay on SYS_CORE. On the P4 the panel needs no CPU, so each task is
 // pinned to the core that was less busy over the last second; a task that is only just starting has
 // not shown up in that figure yet, so the cores that received one in the last two seconds count as
 // busier. Pinned rather than left free because the port pins a task to whichever core it is on when
