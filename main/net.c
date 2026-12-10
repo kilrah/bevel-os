@@ -28,6 +28,8 @@
 #include "fsutil.h"
 #if BOARD_HAS_ETH
 #include "esp_eth.h"
+#include "soc/emac_dma_struct.h"
+#include "driver/gpio.h"
 #endif
 
 #define WIFI_FILE DISK_ROOT "/System/wifi.ini"
@@ -144,6 +146,12 @@ static void eth_start(void)
         ESP_LOGE(TAG, "Ethernet not available: %s", esp_err_to_name(err));
         return;
     }
+    // The P4 sends to the PHY on TX_EN, TXD0 and TXD1, sampled on the 50 MHz reference clock. At the
+    // driver's default drive strength (2) the JC1060P470-V3 lost 5-10% of its frames at 100 Mbit/s (none
+    // at 10), and TCP fell to tens of KB/s; at the strongest (3) none were lost and a download ran at
+    // about 1.5 MB/s. The receive side was never the problem: the EMAC's missed-frame counters stayed at 0.
+    const int tx_pins[] = {BOARD_PIN_ETH_TX_EN, BOARD_PIN_ETH_TXD0, BOARD_PIN_ETH_TXD1};
+    for (int i = 0; i < 3; i++) gpio_set_drive_capability(tx_pins[i], GPIO_DRIVE_CAP_3);
     esp_netif_inherent_config_t base = ESP_NETIF_INHERENT_DEFAULT_ETH();
     base.route_prio = 150;      // above the Wi-Fi station's 100: Ethernet is the default route
     esp_netif_config_t ncfg = {.base = &base, .stack = ESP_NETIF_NETSTACK_DEFAULT_ETH};
@@ -258,6 +266,68 @@ void net_disconnect(bool forget)
     s_state = s_started ? NET_IDLE : NET_OFF;
     s_ip[0] = 0;
     if (forget) { unlink(WIFI_FILE); s_ssid[0] = 0; }
+}
+
+void net_reconnect(void)
+{
+    if (!s_started || !s_ssid[0]) return;
+    s_want = true;
+    s_retries = 0;
+    s_state = NET_CONNECTING;
+    esp_wifi_connect();
+}
+
+// The EMAC's DMA counts frames it had to drop: no free receive descriptor (missed) or the receive FIFO
+// overflowing. The register clears when read, so the totals are kept here. If pings are lost while both
+// stay at 0, the frames never reached the MAC: the PHY, the cable side or the RMII lines.
+void net_eth_diag(char *buf, int n)
+{
+#if BOARD_HAS_ETH
+    static uint32_t missed, overflow;
+    if (!s_eth) { snprintf(buf, n, "eth: not started"); return; }
+    uint32_t v = EMAC_DMA.dmamissedfr.val;
+    missed += v & 0xFFFF;
+    overflow += (v >> 17) & 0x7FF;
+    uint32_t st = EMAC_DMA.dmastatus.val;
+    eth_duplex_t dup = ETH_DUPLEX_HALF;
+    esp_eth_ioctl(s_eth, ETH_CMD_G_DUPLEX_MODE, &dup);
+    uint32_t r[7] = {0};
+    for (int i = 0; i < 7; i++) {
+        uint32_t reg = i < 6 ? i : 0x11;       // BMCR BMSR ID1 ID2 ANAR ANLPAR, then the IP101's interrupt status
+        esp_eth_phy_reg_rw_data_t rw = {.reg_addr = reg, .reg_value_p = &r[i]};
+        esp_eth_ioctl(s_eth, ETH_CMD_READ_PHY_REG, &rw);
+    }
+    gpio_drive_cap_t drv = GPIO_DRIVE_CAP_DEFAULT;
+    gpio_get_drive_capability(BOARD_PIN_ETH_TXD0, &drv);
+    snprintf(buf, n, "eth: link %s %d Mbit/s %s duplex | tx drive %d | dma missed %lu overflow %lu%s%s | rx state %lu tx state %lu"
+             " | phy bmcr %04lx bmsr %04lx id %04lx:%04lx anar %04lx anlpar %04lx r17 %04lx",
+             s_eth_link ? "up" : "down", s_eth_mbps, dup == ETH_DUPLEX_FULL ? "full" : "half", (int)drv,
+             (unsigned long)missed, (unsigned long)overflow, (v & (1u << 16)) ? " (missed wrapped)" : "",
+             (v & (1u << 28)) ? " (overflow wrapped)" : "", (unsigned long)((st >> 17) & 7), (unsigned long)((st >> 20) & 7),
+             (unsigned long)r[0], (unsigned long)r[1], (unsigned long)r[2], (unsigned long)r[3], (unsigned long)r[4],
+             (unsigned long)r[5], (unsigned long)r[6]);
+#else
+    snprintf(buf, n, "eth: this board has none");
+#endif
+}
+
+// The link is still negotiated (forcing a speed with negotiation off makes the switch fall back to half
+// duplex, a mismatch that loses frames by itself): only what the PHY offers changes, then it negotiates again.
+bool net_eth_advertise(int mbps)
+{
+#if BOARD_HAS_ETH
+    if (!s_eth || (mbps != 10 && mbps != 100)) return false;
+    uint32_t anar = mbps == 10 ? 0x0041 : 0x01E1;     // 10 full / 100+10 full and half, IEEE 802.3 selector
+    uint32_t bmcr = 0;
+    esp_eth_phy_reg_rw_data_t rw = {.reg_addr = 4, .reg_value_p = &anar};
+    if (esp_eth_ioctl(s_eth, ETH_CMD_WRITE_PHY_REG, &rw) != ESP_OK) return false;
+    rw = (esp_eth_phy_reg_rw_data_t){.reg_addr = 0, .reg_value_p = &bmcr};
+    if (esp_eth_ioctl(s_eth, ETH_CMD_READ_PHY_REG, &rw) != ESP_OK) return false;
+    bmcr |= (1u << 12) | (1u << 9);                   // negotiation on, restart it
+    return esp_eth_ioctl(s_eth, ETH_CMD_WRITE_PHY_REG, &rw) == ESP_OK;
+#else
+    return false;
+#endif
 }
 
 static void boot_task(void *arg)

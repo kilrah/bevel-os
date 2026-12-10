@@ -65,6 +65,11 @@ The board's other version has a different display, which the OS does not drive.
 - **Long arithmetic on the system core starves USB input.** USB, HID and touch tasks run at priorities
   8-10 on core 0; anything heavier above them stalls the pointer. Building the system sounds is done at
   priority 4 for that reason.
+- **Ethernet TX pins at full drive strength.** At the driver's default (2), the V3 board lost 5-10% of
+  its frames at 100 Mbit/s, intermittently, and TCP crawled at tens of KB/s; 10 Mbit/s was clean.
+  `eth_start` sets TX_EN, TXD0 and TXD1 to drive strength 3, which removed the loss (about 1.5 MB/s).
+  The serial `eth` command prints the EMAC's dropped-frame counters, the PHY's registers and the drive
+  strength; `eth 10` / `eth 100` renegotiate the link offering only that speed, for testing.
 - **Reading the task list** (Tasks window, `tasks` command) holds the other core and masks interrupts on
   both, because the other core's idle task can free a deleted task's TCB during the walk.
 

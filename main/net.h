@@ -20,6 +20,9 @@ void net_status(net_status_t *out);
 int  net_scan(net_ap_t *out, int max);                 // blocks about 2 s; call from a worker task
 void net_connect(const char *ssid, const char *password, bool save);
 void net_disconnect(bool forget);
+void net_reconnect(void);                              // connect again to the saved network after net_disconnect(false)
+void net_eth_diag(char *buf, int n);                   // Ethernet counters and PHY registers, for the serial console
+bool net_eth_advertise(int mbps);                      // test aid: negotiate again offering only 10 or 100 Mbit/s full duplex
 
 // An HTTP(S) request (net.c). Follows redirects; waits for the whole answer. The answer's body and
 // headers come from grow (realloc-like: old block, bytes to keep, new size; NULL: the system's PSRAM

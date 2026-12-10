@@ -190,6 +190,23 @@ bool os_serial_command(const char *cmd, char *arg)
         serial_printf("written\n");
         return true;
     }
+    if (!strcmp(cmd, "eth")) {        // Ethernet drop counters and PHY registers (net_eth_diag); eth 10 | 100: renegotiate
+        if (arg && (!strcmp(arg, "10") || !strcmp(arg, "100"))) {
+            serial_printf("eth: offering %s Mbit/s: %s\n", arg, net_eth_advertise(atoi(arg)) ? "renegotiating" : "failed");
+            return true;
+        }
+        char b[320];
+        net_eth_diag(b, sizeof(b));
+        serial_printf("%s\n", b);
+        return true;
+    }
+    if (!strcmp(cmd, "wifi")) {       // wifi off | on: disconnect from / reconnect to the saved network
+        if (arg && !strcmp(arg, "off")) net_disconnect(false);
+        else if (arg && !strcmp(arg, "on")) net_reconnect();
+        else { serial_printf("wifi off | on\n"); return true; }
+        serial_printf("wifi %s\n", arg);
+        return true;
+    }
     if (!strcmp(cmd, "net")) {
         net_status_t st;
         net_status(&st);
