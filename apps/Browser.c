@@ -2174,8 +2174,15 @@ int app_main(const bevel_api_t *api, const char *arg)
     os->menu_state(BC_SCRIPTS, engine ? BV_MI_CHECKED : BV_MI_DISABLED);
     os->menu_state(BC_TEXT_ONLY, !engine_ok ? BV_MI_DISABLED : engine ? 0 : BV_MI_CHECKED);
 #endif
-    // the loader decodes pictures for the engine (PNG's inflate tables are on the stack)
-    if (os->thread_start(loader, NULL, 32768)) { os->msgbox("Browser", "The browser could not start its loader.", BV_MB_OK); return 1; }
+    // the loader decodes pictures for the engine (PNG's inflate tables are on the stack). Without the
+    // engine (the S3) it only fetches, TLS included, and 32 KB is more than the S3's largest free block of
+    // internal RAM (31 KB), so the thread could not start there at all.
+#if WEB_ENGINE
+    if (os->thread_start(loader, NULL, 32768)) {
+#else
+    if (os->thread_start(loader, NULL, 16384)) {
+#endif
+        os->msgbox("Browser", "The browser could not start its loader.", BV_MB_OK); return 1; }
     // started with no address: the program's own path is the argument then
     go(arg && arg[0] && !ext_is(arg, "elf") ? arg : "about:home", 1);
     uint32_t last_tick = 0;
