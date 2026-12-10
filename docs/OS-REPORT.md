@@ -63,8 +63,7 @@ no longer applies; "survives the plug being pulled" replaced it and is tested.
 - **Robustness**: CPU exceptions inside an app task are caught and become an error dialog; an app
   that stops reading events is marked "not responding" and can be ended from the task list
   (Ctrl+Alt+Del); app memory is tracked and freed. Files are saved through a temporary file and a
-  rename. The bundled programs and sample files are also stored in the firmware and are put back
-  on the drive if it ever has to be reformatted. The shut-down screen restarts on any key, so
+  rename. The shut-down screen restarts on any key, so
   the reset button is never needed.
 - **Test channel** (`main/serial.c`, `tools/bv.py`): 2 Mbaud serial commands for framebuffer
   dumps (0.4 s per PNG), key and mouse injection, window/focus state, benchmarks and file checks.

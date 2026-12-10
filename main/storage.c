@@ -10,8 +10,6 @@
 #include "wear_levelling.h"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
-#include "esp_app_desc.h"
-#include "miniz.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
@@ -35,52 +33,11 @@
 static wl_handle_t s_wl = WL_INVALID_HANDLE;
 static bool s_mounted;
 
-static bool s_new_firmware;   // this firmware has not written its bundled files to the drive yet
-
 #if BOARD_HAS_SD
 static void sd_task(void *arg);
 static TaskHandle_t s_sd_task;
 static SemaphoreHandle_t s_sd_eject_done;
 #endif
-
-// The files the firmware carries are compressed (tools/pack_bundle.py): their size (4 bytes,
-// little-endian), then a zlib stream. They are inflated straight into the file with the decompressor in
-// the chip's ROM, through its 32 KB window, so even the largest needs no more memory than that.
-static void restore_file(const char *path, const uint8_t *packed, const uint8_t *end, bool if_differs)
-{
-    size_t len = packed[0] | packed[1] << 8 | packed[2] << 16 | (size_t)packed[3] << 24;
-    struct stat st;
-    if (stat(path, &st) == 0 && (!if_differs || ((size_t)st.st_size == len && !s_new_firmware))) return;
-    tinfl_decompressor *r = malloc(sizeof(*r));
-    uint8_t *win = malloc(TINFL_LZ_DICT_SIZE);
-    FILE *f = r && win ? fopen(path, "wb") : NULL;
-    bool ok = false;
-    if (f) {
-        tinfl_init(r);
-        const uint8_t *in = packed + 4;
-        size_t pos = 0, written = 0;
-        for (;;) {
-            size_t in_n = end - in, out_n = TINFL_LZ_DICT_SIZE - pos;
-            tinfl_status st2 = tinfl_decompress(r, in, &in_n, win, win + pos, &out_n, TINFL_FLAG_PARSE_ZLIB_HEADER);
-            in += in_n;
-            if (out_n && fwrite(win + pos, 1, out_n, f) != out_n) break;
-            written += out_n;
-            pos = (pos + out_n) & (TINFL_LZ_DICT_SIZE - 1);
-            if (st2 == TINFL_STATUS_DONE) { ok = written == len; break; }
-            if (st2 != TINFL_STATUS_HAS_MORE_OUTPUT) break;
-        }
-        fclose(f);
-        // a half-written program is worse than none: the next start puts it back
-        if (!ok) { ESP_LOGE("disk", "could not restore %s", path); unlink(path); }
-    }
-    free(win);
-    free(r);
-}
-
-// a packed file the build embedded (main/CMakeLists.txt): Doom.elf is _binary_Doom_elf_z_start...
-#define PACKED(sym) \
-    extern const uint8_t sym##_start[] asm("_binary_" #sym "_z_start"); \
-    extern const uint8_t sym##_end[] asm("_binary_" #sym "_z_end")
 
 bool storage_init(void)
 {
@@ -91,28 +48,14 @@ bool storage_init(void)
     };
     esp_err_t err = esp_vfs_fat_spiflash_mount_rw_wl(DISK_ROOT, "storage", &cfg, &s_wl);
     s_mounted = err == ESP_OK;
-    boot_sub(BOOT_STAGE_DRIVE, 1, 7, s_mounted ? "mounted" : "mount failed");
+    boot_sub(BOOT_STAGE_DRIVE, 1, 2, s_mounted ? "mounted" : "mount failed");
     if (!s_mounted) ESP_LOGE("disk", "mount failed: %s", esp_err_to_name(err));
     else {
-        // A blank drive (first boot, or reformatted after a power cut damaged it) gets its
-        // folders and the welcome file back, so the OS always comes up usable.
-        PACKED(Welcome_txt);
-        struct stat st;
-        // Each firmware build stamps the drive; a different stamp means the bundled programs
-        // on the drive may be older than the ones in this firmware.
-        char stamp[65] = "", have[65] = "";
-        boot_sub(BOOT_STAGE_DRIVE, 2, 7, "checking the drive's stamp");
-        esp_app_get_elf_sha256(stamp, sizeof(stamp));
-        FILE *sf = fopen(DISK_ROOT "/System/firmware.id", "rb");
-        if (sf) { size_t k = fread(have, 1, 64, sf); have[k] = 0; fclose(sf); }
-        s_new_firmware = strcmp(stamp, have) != 0;
-        // "blank" = the sample files of this firmware were never installed on this drive
-        bool blank = stat(DISK_ROOT "/System/samples-2", &st) != 0;
-        boot_sub(BOOT_STAGE_DRIVE, 3, 7, "folders");
+        // The files on the drive come from disk/ in the repo, written as a whole image with
+        // `idf.py storage-flash` (main/CMakeLists.txt), not from the firmware. A blank drive (never
+        // written, or reformatted after a power cut damaged it) still gets its folders, so the OS comes
+        // up usable; the programs and fonts are then missing until the image is written again.
         mkdir(DISK_ROOT "/Documents", 0777);
-        if (blank) {
-            restore_file(DISK_ROOT "/Documents/Welcome.txt", Welcome_txt_start, Welcome_txt_end, false);
-        }
         mkdir(DISK_ROOT "/Pictures", 0777);
         mkdir(DISK_ROOT "/Music", 0777);
         mkdir(DISK_ROOT "/Apps", 0777);
@@ -123,55 +66,6 @@ bool storage_init(void)
         mkdir(USB_ROOT, 0777);   // and the ones a USB stick, floppy disk or CD is mounted on
         mkdir(FLOPPY_ROOT, 0777);
         mkdir(CD_ROOT, 0777);
-        // The bundled programs are kept in the firmware too and put back if missing or outdated.
-        // One block of the boot bar per program: after a firmware update these are rewritten, which
-        // is the part of the boot the user notices (Doom.elf alone is most of a megabyte).
-        #define BUNDLED(sym, file) do { \
-            PACKED(sym##_elf); \
-            char what[32]; \
-            snprintf(what, sizeof(what), "restoring %s", #file); \
-            boot_sub(BOOT_STAGE_DRIVE, k < 7 ? k + 1 : 7, 7, what); k++; \
-            restore_file(DISK_ROOT "/Apps/" file, sym##_elf_start, sym##_elf_end, true); } while (0)
-        int k = 3;      // "folders" was block 3, so the programs are blocks 4..7 of the drive stage
-        BUNDLED(Snake, "Snake.elf");
-        BUNDLED(Hello, "Hello.elf");
-        BUNDLED(CrashTest, "CrashTest.elf");
-#if BOARD_HAS_AUDIO
-        BUNDLED(Player, "Player.elf");      // the music player: WAV, MP3 and audio CDs
-#endif
-        BUNDLED(Doom, "Doom.elf");
-        BUNDLED(Browser, "Browser.elf");    // the web browser (apps/Browser.c)
-#if CONFIG_IDF_TARGET_ESP32P4
-        BUNDLED(WLED, "WLED.elf");          // LED strips on the expansion header (apps/wled)
-        // the page engine, which the Browser and WLED load (apps/web/web_lib.h), and the fonts it draws
-        // with (apps/web/font.c); kept current like the programs
-        PACKED(Web_lib);
-        restore_file(DISK_ROOT "/System/Web.lib", Web_lib_start, Web_lib_end, true);
-        mkdir(DISK_ROOT "/System/Fonts", 0777);
-        PACKED(Sans_ttf);
-        PACKED(Sans_Bold_ttf);
-        PACKED(Mono_ttf);
-        PACKED(OFL_txt);
-        restore_file(DISK_ROOT "/System/Fonts/Sans.ttf", Sans_ttf_start, Sans_ttf_end, true);
-        restore_file(DISK_ROOT "/System/Fonts/Sans-Bold.ttf", Sans_Bold_ttf_start, Sans_Bold_ttf_end, true);
-        restore_file(DISK_ROOT "/System/Fonts/Mono.ttf", Mono_ttf_start, Mono_ttf_end, true);
-        restore_file(DISK_ROOT "/System/Fonts/OFL.txt", OFL_txt_start, OFL_txt_end, true);
-#endif
-        PACKED(Bevel_bmp);
-        if (s_new_firmware) {
-            sf = fopen(DISK_ROOT "/System/firmware.id", "wb");
-            if (sf) { fwrite(stamp, 1, strlen(stamp), sf); fclose(sf); }
-        }
-        if (blank) {
-            restore_file(DISK_ROOT "/Pictures/Bevel.bmp", Bevel_bmp_start, Bevel_bmp_end, false);
-            boot_sub(BOOT_STAGE_DRIVE, 7, 7, "sample files");
-#if BOARD_HAS_AUDIO
-            PACKED(Chime_wav);
-            restore_file(DISK_ROOT "/Music/Chime.wav", Chime_wav_start, Chime_wav_end, false);
-#endif
-            FILE *m = fopen(DISK_ROOT "/System/samples-2", "wb");
-            if (m) fclose(m);
-        }
     }
 #if BOARD_HAS_SD
     s_sd_eject_done = xSemaphoreCreateBinary();

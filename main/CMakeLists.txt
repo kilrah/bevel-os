@@ -8,35 +8,16 @@ if(IDF_TARGET STREQUAL "esp32s3")
     # self-test that measures the sync signals on the pins
     set(BOARD_SRCS "display_vga.c" "vga.c" "pie.S" "diag.c")
     set(BOARD_REQUIRES esp_driver_uart esp_driver_pcnt esp_driver_ledc esp_driver_rmt xtensa)
-    set(APP_DIR "../disk/Apps/esp32s3")
 else()
     # Guition JC1060P470-V2: MIPI-DSI panel, capacitive touch, camera connector, wired Ethernet,
     # microSD on the second SDMMC slot
     set(BOARD_SRCS "display_dsi.c" "touch.c" "app_camera.c")
     set(BOARD_REQUIRES esp_driver_ledc esp_driver_rmt esp_driver_sdmmc sdmmc esp_mm esp_eth riscv espressif__esp_video)
-    set(APP_DIR "../disk/Apps/esp32p4")
 endif()
 
 # Audio (I2S mixer) and the RTC on I2C are compiled for both boards: on the S3 they are asked for and
 # answer "no such hardware" (board.h: BOARD_HAS_AUDIO, BOARD_HAS_RTC), which keeps the program API,
 # the Settings sliders and the taskbar clock the same shape on both.
-# Loadable programs are built for one CPU each: same source, two toolchains.
-# tools/build_apps.sh and tools/build_doom.sh take the target as an argument.
-# What goes into the image: the sample files and the programs for this board, each compressed at build
-# time (tools/pack_bundle.py; storage.c inflates them onto the drive). On the S3 the 705 kB chime is not
-# worth embedding (there is nothing to make noise), so it is not in the list.
-set(EMBEDDED "../disk/Documents/Welcome.txt" "../disk/Pictures/Bevel.bmp"
-             "${APP_DIR}/Snake.elf" "${APP_DIR}/Hello.elf" "${APP_DIR}/CrashTest.elf" "${APP_DIR}/Doom.elf"
-             "${APP_DIR}/Browser.elf")
-if(NOT IDF_TARGET STREQUAL "esp32s3")
-    # and the music player (apps/Player.c): the S3 has no sound output for it
-    list(APPEND EMBEDDED "../disk/Music/Chime.wav" "${APP_DIR}/Player.elf" "${APP_DIR}/WLED.elf")
-    # and the page engine (apps/web), a library the Browser and WLED load, with its fonts and their
-    # licence (Noto, SIL OFL 1.1)
-    list(APPEND EMBEDDED "${APP_DIR}/Web.lib" "../disk/System/Fonts/Sans.ttf" "../disk/System/Fonts/Sans-Bold.ttf" "../disk/System/Fonts/Mono.ttf"
-                         "../disk/System/Fonts/OFL.txt")
-endif()
-
 idf_component_register(SRCS "main.c" "boot.c" "board.c" "audio.c" "clock.c" ${BOARD_SRCS}
                             "gfx.c" "comp.c" "input.c" "layout_gen.c" "serial.c" "perf.c"
                             "wm.c" "ui.c" "menu.c" "shell.c" "dlg.c" "apps.c" "apps_basic.c"
@@ -48,17 +29,25 @@ idf_component_register(SRCS "main.c" "boot.c" "board.c" "audio.c" "clock.c" ${BO
                                 esp_timer esp_hw_support fatfs wear_levelling vfs mbedtls esp_app_format
                                 esp_wifi esp_netif esp_event nvs_flash esp_http_client esp_http_server esp-tls
                                 ${BOARD_REQUIRES})
+# The drive is not in the firmware: disk/ is written to the storage partition as its own image, with
+#   idf.py -p PORT storage-flash        (tools/flash.ps1 -Disk)
+# which replaces everything on the drive. disk/Apps/<target> holds the programs built for this CPU
+# (tools/build_apps.sh, tools/build_doom.sh): tools/stage_disk.py puts them in /Apps and leaves the
+# other CPU's out, and tools/mkdiskimg.py makes the wear-levelled FAT image the firmware mounts. The image is made only for that command, not by a normal build.
 idf_build_get_property(python PYTHON)
-foreach(file ${EMBEDDED})
-    get_filename_component(src "${file}" ABSOLUTE)
-    get_filename_component(name "${file}" NAME)
-    set(packed "${CMAKE_CURRENT_BINARY_DIR}/bundle/${name}.z")      # Doom.elf -> _binary_Doom_elf_z_start
-    add_custom_command(OUTPUT "${packed}"
-        COMMAND "${python}" "${CMAKE_CURRENT_SOURCE_DIR}/../tools/pack_bundle.py" "${src}" "${packed}"
-        DEPENDS "${src}" "${CMAKE_CURRENT_SOURCE_DIR}/../tools/pack_bundle.py"
-        VERBATIM)
-    target_add_binary_data(${COMPONENT_LIB} "${packed}" BINARY)
-endforeach()
+idf_build_get_property(idf_path IDF_PATH)
+partition_table_get_partition_info(storage_size "--partition-name storage" "size")
+set(staged "${CMAKE_BINARY_DIR}/disk")
+set(storage_image "${CMAKE_BINARY_DIR}/storage.bin")
+add_custom_target(disk_image
+    COMMAND "${python}" "${CMAKE_CURRENT_SOURCE_DIR}/../tools/stage_disk.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../disk" "${IDF_TARGET}" "${staged}"
+    COMMAND ${CMAKE_COMMAND} -E env "IDF_PATH=${idf_path}"
+            "${python}" "${CMAKE_CURRENT_SOURCE_DIR}/../tools/mkdiskimg.py" "${staged}" "${storage_image}"
+            --partition_size ${storage_size} --sector_size ${CONFIG_WL_SECTOR_SIZE}
+    COMMENT "Drive image from disk/ for ${IDF_TARGET}"
+    VERBATIM)
+esp_partition_register_target(storage "${storage_image}" DEPENDS disk_image)
 target_compile_options(${COMPONENT_LIB} PRIVATE -Wno-format-truncation)
 if(NOT IDF_TARGET STREQUAL "esp32s3")
     # The drawing loops run from cached memory, and where they fall across cache lines changed text and

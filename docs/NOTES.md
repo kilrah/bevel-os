@@ -37,9 +37,8 @@
   test capitals.
 - The scan-out interrupt must stay on the same core as the GUI task (see docs/PERF.md).
 - Doom: engine source and WAD are not in the repo (`tools/fetch_doom.sh`); `tools/build_doom.sh` builds
-  `disk/Apps/Doom.elf`, which is embedded in the firmware. `tools/elf_fix.py` removes one empty relocation
-  that the loader's validator rejects. Bundled programs on the drive are refreshed when the firmware's
-  build stamp (`/disk/System/firmware.id`) changes.
+  `disk/Apps/<target>/Doom.elf`, which goes on the drive with the drive image (`tools\flash.ps1 -Disk`).
+  `tools/elf_fix.py` removes one empty relocation that the loader's validator rejects.
 - USB hubs: CONFIG_USB_HOST_HUBS_SUPPORTED=y. The hub and its devices draw power from the box's "5V" port.
 - USB sticks (FAT only) mount at /disk/USB. Eject is in Files (button inside the drive, File menu, right-click)
   and the Terminal, for sticks and SD cards. Host channels are the limit on the S3 (8): a hub takes 2, a stick 3,

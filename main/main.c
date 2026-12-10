@@ -294,7 +294,7 @@ static void gui_task(void *unused)
     boot_init();
     boot_stage(BOOT_STAGE_DRIVE);
     storage_init();
-    boot_sub(BOOT_STAGE_DRIVE, 7, 7, "card slot watching");
+    boot_sub(BOOT_STAGE_DRIVE, 2, 2, "card slot watching");
     // Sound comes next rather than last: the mixer task spends a while synthesising the system sounds,
     // and starting it here puts that work alongside the drive, the programs and the wait for the pointer
     // instead of after everything - so the startup chime is ready when the desktop appears, not a beat later.

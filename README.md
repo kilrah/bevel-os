@@ -205,9 +205,9 @@ C and a little assembly). The full description is in [docs/OS-REPORT.md](docs/OS
   cached whole in PSRAM on the P4 (16 cylinders on the S3).
 - **Storage** (`main/storage.c`, `partitions.csv`): the S3 board has **no SD card**. The drive is a
   12 MB wear-levelled FAT partition in the board's own flash, mounted at `/disk`. It is formatted
-  automatically if it cannot be mounted. The bundled apps and sample files are also embedded in the
-  firmware and are written back to the drive when they are missing or when the firmware changes
-  (`/disk/System/firmware.id`). Settings live in `/disk/System/settings.ini`.
+  automatically if it cannot be mounted. The firmware does not carry the drive's files: `disk/` is
+  written to the partition as a separate image (see Building). Settings live in
+  `/disk/System/settings.ini`.
 - **Apps** (`main/app_loader.c`, `apps/`): position-independent ELF files loaded with Espressif's
   `elf_loader` into PSRAM, each in its own task with a private canvas. Apps see only the function
   table in `apps/bevel.h` plus a small C-library table; their memory and open files are tracked
@@ -232,10 +232,6 @@ C and a little assembly). The full description is in [docs/OS-REPORT.md](docs/OS
   text instead of with the engine (remembered in `/disk/System/Browser/text-only`). On the S3 (no true-colour layer)
   the browser lays HTML out as text: headings, lists, links, preformatted text and simple search
   forms.
-- **Bundled files** (`main/storage.c`, `tools/pack_bundle.py`): the programs, sample files and fonts
-  the firmware puts on the drive are zlib-compressed at build time and inflated by the
-  decompressor in the chip's ROM as they are written, which saves about 600 KB of the app
-  partition.
 - **Serial channel** (`main/serial.c`, `tools/bv.py`): a command line on the COM port (USB on the P4, 2 Mbaud on the S3)
   for framebuffer dumps (a PNG in 0.4 s), key and mouse injection, benchmarks and file upload.
   This is how the agent saw and tested the screen.
@@ -286,11 +282,15 @@ adds `sdkconfig.defaults.p4v3` to turn off the pre-3.0 chip support (`tools\flas
 through the C6 on the P4); a preset's `sdkconfig` is generated from those two files the first time
 it is configured, and none is kept in the tree. To change an option for good, put it in one of the
 defaults files; `idf.py --preset <board> menuconfig` only changes that build directory's copy.
-The `storage` partition is not flashed: the firmware formats it on first boot and fills it with the
-bundled files.
+The drive (the `storage` partition) is not part of the firmware and `idf.py flash` leaves it alone. Write
+it with `tools\flash.ps1 -Disk` (or `idf.py -p PORT storage-flash`): that makes a FAT image of `disk/`
+for the board being built (`tools/stage_disk.py`: the programs from `disk/Apps/<target>/` go to `/Apps`,
+`Web.lib` to `/System`) and flashes it, **replacing everything on the drive**. Do it once on a new
+board, and again when the programs or fonts in `disk/` change; to update one file, `bv.py put` it.
+A drive that was never written (or was reformatted after damage) comes up with empty folders.
 
-The prebuilt apps in `disk/Apps/esp32s3/` and `disk/Apps/esp32p4/` are embedded into the firmware, so
-the build works without building them first. `tools/build_apps.sh esp32s3|esp32p4` and
+The prebuilt apps in `disk/Apps/esp32s3/` and `disk/Apps/esp32p4/` are in the repo, so the drive image
+can be made without building them first. `tools/build_apps.sh esp32s3|esp32p4` and
 `tools/build_doom.sh esp32s3|esp32p4` rebuild them for the chosen chip.
 
 ### The serial tool
@@ -327,14 +327,13 @@ tools/build_apps.sh esp32s3               # apps/*.c -> disk/Apps/esp32s3/*.elf 
 python3 tools/bv.py put disk/Apps/esp32s3/Snake.elf /disk/Apps/Snake.elf
 ```
 
-Or rebuild and flash the firmware, which embeds the programs of whichever board you are building
-and writes them to the drive on the next boot. Run an app from Files, the Bevel menu (Programs), or
+Or write the whole drive again with `tools\flash.ps1 -Disk` (this replaces what is on it). Run an app from Files, the Bevel menu (Programs), or
 the Terminal (`run Snake`).
 
 ## Music player
 
 `apps/Player.c` is the P4 board's music player, a loadable program like the games (the S3 board has no
-sound output, so it is neither built nor embedded there). The desktop's Player icon starts it, and
+sound output, so it is not built there). The desktop's Player icon starts it, and
 opening a `.wav` or `.mp3` file in Files hands the file to it; a second file goes to the window that is
 already open rather than starting another copy.
 

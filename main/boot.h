@@ -1,7 +1,7 @@
 // Boot splash and progress bar.
 //
 // The panel wakes up long before the desktop is ready to answer the mouse: the drive has to be
-// mounted (and after a firmware update its bundled files rewritten, which takes seconds), the
+// mounted, the
 // programs on it scanned, the touch panel and the audio started, and a USB keyboard or mouse has to
 // be enumerated before anything on the screen can be clicked. The desktop's own pixels only reach the
 // framebuffer at the first wm_pump(), so from boot_init() until that moment this screen owns the
@@ -16,7 +16,7 @@
 // of the bar. The two board-dependent stages (touch, sound) are always reported: on a board without
 // that hardware the stage is done at once, so the bar only ticks forward.
 enum {
-    BOOT_STAGE_DRIVE = 0,   // mount the drive, restore the bundled files
+    BOOT_STAGE_DRIVE = 0,   // mount the drive, make its folders
     BOOT_STAGE_SOUND,       // start the audio: the system sounds are synthesised here, in the background
     BOOT_STAGE_SETTINGS,
     BOOT_STAGE_CLOCK,
