@@ -1,0 +1,2 @@
+/* the loader needs only the entry point: everything else binds inside the program */
+{ global: bevel_entry; local: *; };
