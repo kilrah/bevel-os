@@ -15,6 +15,7 @@ const app_def_t os_apps[] = {
 #if BOARD_HAS_AUDIO
     {"Player",    "Music &Player",       &icon16_sound,    &icon32_sound,    app_player,   APP_ON_DESKTOP},   // runs Apps/Player.elf
 #endif
+    {"Calculator", "Ca&lculator",       &icon16_calc,     &icon32_calc,     app_calc,     APP_ON_DESKTOP},
     {"Network",   "&Network",            &icon16_computer, &icon32_computer, app_network,  APP_ON_DESKTOP},
     {"Terminal",  "T&erminal",           &icon16_terminal, &icon32_terminal, app_terminal, APP_ON_DESKTOP},
     {"Settings",  "&Settings",           &icon16_settings, &icon32_settings, app_settings, APP_ON_DESKTOP},

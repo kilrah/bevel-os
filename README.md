@@ -60,7 +60,7 @@ These are screenshots taken from the boards using the remote desktop viewer.
 
 **Built-in programs**
 - Files (copy, move, rename, delete, folders, free space, eject), Text Editor, Picture Viewer
-  (BMP, PNG, baseline JPEG; zoom, pan, pinch), Terminal, Settings, Network, System Information,
+  (BMP, PNG, baseline JPEG; zoom, pan, pinch), Calculator, Terminal, Settings, Network, System Information,
   Tasks (live CPU and memory per task and program), Help, Benchmark and Widget Gallery.
 - P4 board only: Camera (live picture, photos saved as BMP) and a desktop picture.
 

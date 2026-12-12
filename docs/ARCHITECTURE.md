@@ -64,7 +64,7 @@ from ASCII-art sources in `tools/assets/src/`.
   screen until the keyboard and mouse have enumerated (up to 4 s), so the desktop never appears
   frozen. `boottime` on the serial console prints the stage timings.
 - Built-in programs: `main/apps.c`, `apps_basic.c`, `app_files.c`, `app_editor.c`, `app_misc.c`
-  (settings), `app_net.c` (Network), `app_camera.c`, `sysstats.c` (Tasks).
+  (settings), `app_net.c` (Network), `app_calc.c` (Calculator), `app_camera.c`, `sysstats.c` (Tasks).
 
 ## Input
 
