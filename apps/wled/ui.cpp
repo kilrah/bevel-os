@@ -1,12 +1,12 @@
 // WLED as a Bevel OS program: the main loop, and the window.
 //
-// The window shows WLED's own web page, the one it serves on port 8080, drawn by the page engine
-// library (/System/Web.lib, apps/web/web_view.h); its requests go straight to WLED's handlers
-// (bevel_http_local), not through the network. View > Control panel shows instead a control page
-// drawn natively (in the true-colour layer, with the system's UI font), which is also what the window
-// shows on a system without the engine: power and brightness, a colour wheel for the selected
+// The window shows a control page drawn natively (in the true-colour layer, with the system's UI
+// font): power and brightness, a colour wheel for the selected
 // segments' three colours, the effect and palette lists with the effect's own sliders, the presets,
-// the LEDs as they are now, and the first output's pin, length and chip type.
+// the LEDs as they are now, and the first output's pin, length and chip type. View > Web page shows
+// instead WLED's own web page, the one it serves on port 8080, drawn by the page engine library
+// (/System/Web.lib, apps/web/web_view.h), which is loaded only then; the page's requests go straight
+// to WLED's handlers (bevel_http_local), not through the network.
 #include "wled.h"
 #include "../app_font.h"
 #include "web_lib.h"
@@ -656,6 +656,7 @@ static uint32_t state_sig()
 #define HOME_URL "http://localhost/"     // what the view's requests to WLED itself start with
 static web_view_t *view;
 static bool web_mode;                    // the web page is shown (else the control panel)
+static bool web_failed;                  // the page engine could not be loaded: the control panel only
 enum { CMD_WEB = 1, CMD_PANEL, CMD_HOME, CMD_BACK, CMD_RELOAD };
 static const char s_menu[] = "&View\n|1|&Web page\tF2\n|2|&Control panel\tF3\n|-\n|3|&Home\tAlt+Home\n|4|&Back\tAlt+Left\n"
                              "|5|&Reload\tF5\n";
@@ -685,10 +686,33 @@ static int local_fetch(void *ctx, const char *url, const char *method, const cha
     return 1;
 }
 
+// the page engine and the view, the first time the web page is asked for
+static bool open_view()
+{
+    if (view) return true;
+    if (web_failed) return false;
+    if (web_lib_open(bv) == 0) {
+        web_view_host_t h = {};
+        h.fetch = local_fetch;
+        h.storage_dir = "/disk/System/WLED";
+        h.scripts = 1;
+        view = web_view_new(&h);
+    }
+    if (!view) {
+        web_failed = true;
+        bv->log("WLED: no page engine (/System/Web.lib): the control panel only");
+        bv->msgbox("WLED", "The web page needs the page engine (/System/Web.lib), which could not be loaded.", BV_MB_OK);
+        return false;
+    }
+    web_view_place(view, 0, 0, W, H);
+    web_view_open(view, HOME_URL, nullptr, 0);
+    return true;
+}
+
 static void show_mode(bool web)
 {
-    web_mode = web && view;
-    bv->menu_state(CMD_WEB, (web_mode ? BV_MI_CHECKED : 0) | (view ? 0 : BV_MI_DISABLED));
+    web_mode = web && open_view();
+    bv->menu_state(CMD_WEB, (web_mode ? BV_MI_CHECKED : 0) | (web_failed || bv->version < 8 ? BV_MI_DISABLED : 0));
     bv->menu_state(CMD_PANEL, web_mode ? 0 : BV_MI_CHECKED);
     for (int c = CMD_HOME; c <= CMD_RELOAD; c++) bv->menu_state(c, web_mode ? 0 : BV_MI_DISABLED);
     if (web_mode) web_view_repaint(view);
@@ -729,19 +753,8 @@ int app_main(const bevel_api_t *os, const char *arg)
     load_presets();
     out_from_bus();
     reveal_current();
-    // the web page, if the system has the page engine (program interface 8)
-    if (web_lib_open(os) == 0) {
-        web_view_host_t h = {};
-        h.fetch = local_fetch;
-        h.storage_dir = "/disk/System/WLED";
-        h.scripts = 1;
-        view = web_view_new(&h);
-    }
-    if (view) {
-        web_view_place(view, 0, 0, W, H);
-        web_view_open(view, HOME_URL, nullptr, 0);
-    } else os->log("WLED: no page engine (/System/Web.lib): the control panel only");
-    if (os->version >= 6) show_mode(view != nullptr);
+    // the control panel first; the page engine is loaded when the web page is asked for (View > Web page)
+    if (os->version >= 6) show_mode(false);
 
     uint32_t last_sig = 0, last_check = 0, last_leds = 0, last_fps = 0, web_at = 0;
     unsigned busses = BusManager::getNumBusses();
@@ -752,7 +765,7 @@ int app_main(const bevel_api_t *os, const char *arg)
         if (os->event(&ev, 2)) {
             do {
                 if (ev.type == BV_COMMAND) { command(ev.x, dirty); web_due = true; continue; }
-                if (ev.type == BV_KEY_DOWN && view) {
+                if (ev.type == BV_KEY_DOWN && os->version >= 8 && !web_failed) {
                     int alt = ev.mods & BV_MOD_ALT;
                     int c = ev.key == BV_K_F2 ? CMD_WEB : ev.key == BV_K_F3 ? CMD_PANEL : ev.key == BV_K_F5 ? CMD_RELOAD
                           : alt && ev.key == BV_K_HOME ? CMD_HOME : alt && ev.key == BV_K_LEFT ? CMD_BACK : 0;
